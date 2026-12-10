@@ -1712,7 +1712,7 @@ def _public_schedule_context():
         "api_blocked": api_retry_in_seconds > 0,
         "api_retry_in_seconds": api_retry_in_seconds,
         "api_retry_at": api_block_until_ts(),
-        "bot_sleeping": bot_sleeping,
+        "bot_sleeping": bool(_bot_status_snapshot().get("sleeping", False)),
     }
 
 
@@ -4217,14 +4217,50 @@ def _offline_schedule_is_active(now=None, schedule=None):
 
 
 def run_offline_schedule_watcher():
-    """Disconnect Discord during scheduled windows while leaving Flask/status alive."""
+    """Apply shared manual ON/OFF changes and the configured offline schedule."""
     global bot_sleeping, _offline_schedule_active
+    previous_manual_enabled = _manual_bot_enabled()
+
     while True:
         time.sleep(15)
         try:
-            if not _manual_bot_enabled():
+            manual_enabled = _manual_bot_enabled()
+            schedule_active = _offline_schedule_is_active()
+
+            if manual_enabled != previous_manual_enabled:
+                previous_manual_enabled = manual_enabled
+                if not manual_enabled:
+                    bot_sleeping = True
+                    try:
+                        if bot.loop and not bot.loop.is_closed() and not bot.is_closed():
+                            asyncio.run_coroutine_threadsafe(bot.close(), bot.loop).result(timeout=30)
+                    except Exception as stop_error:
+                        print(f"Remote manual OFF disconnect failed: {stop_error}", flush=True)
+                    _queue_status_event(
+                        "sleeping", "Bot manually stopped",
+                        "An administrator turned off the Discord connection from the dashboard.",
+                        "The web dashboard remains available.",
+                        "bot_manual_off",
+                    )
+                elif schedule_active:
+                    # Preserve the scheduled pause; the schedule-end branch below
+                    # will wake the worker when the configured window finishes.
+                    bot_sleeping = True
+                    _offline_schedule_active = True
+                else:
+                    bot_sleeping = False
+                    os.environ["BOT_START_ATTEMPT"] = "0"
+                    os.environ["BOT_WAKING_FROM_SLEEP"] = "1"
+                    try:
+                        if TOKEN:
+                            _start_bot_background()
+                    except Exception as start_error:
+                        print(f"Remote manual ON could not start Discord: {start_error}", flush=True)
+
+            if not manual_enabled:
                 continue
-            active = _offline_schedule_is_active()
+
+            active = schedule_active
             if active and not _offline_schedule_active and not bot_sleeping:
                 _offline_schedule_active = True
                 bot_sleeping = True
@@ -4257,8 +4293,7 @@ def run_offline_schedule_watcher():
         except SystemExit:
             raise
         except Exception as exc:
-            print(f"Offline schedule watcher error: {exc}")
-
+            print(f"Offline schedule watcher error: {exc}", flush=True)
 
 def run_status_checker():
     """Sample bot connectivity and retry queued status notifications."""
