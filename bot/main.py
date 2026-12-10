@@ -168,6 +168,9 @@ from utils.carry_applications import (
 from utils import blacklists, audit, pin_permissions, points
 from utils.service_runtime import (
     get_service_role, publish_bot_heartbeat, read_bot_heartbeat,
+    enqueue_remote_status_notification, get_remote_pending_notifications,
+    mark_remote_notification_delivered, has_remote_render_event,
+    mark_remote_render_event,
 )
 from utils.transcripts import render_preview_transcript, theme_saved_transcript
 from utils.dashboard_settings import (
@@ -707,8 +710,15 @@ def receive_render_status_webhook():
     if not event_id:
         return jsonify({"error": "missing event ID"}), 400
 
-    from utils.status_history import has_render_event, mark_render_event, queue_notification, mark_notification_delivered, get_pending_notifications
-    if has_render_event(event_id):
+    if get_service_role() == "web":
+        already_processed = has_remote_render_event(event_id)
+    else:
+        from utils.status_history import (
+            has_render_event, mark_render_event, queue_notification,
+            mark_notification_delivered, get_pending_notifications,
+        )
+        already_processed = has_render_event(event_id)
+    if already_processed:
         return jsonify({"received": True, "duplicate": True}), 200
 
     service_name = str(data.get("serviceName") or "Carry Ticket Bot")[:120]
@@ -734,22 +744,42 @@ def receive_render_status_webhook():
     elif event_type in event_map:
         event_type_key, title, message = event_map[event_type]
     else:
-        mark_render_event(event_id)
+        if get_service_role() == "web":
+            mark_remote_render_event(event_id)
+        else:
+            mark_render_event(event_id)
         return jsonify({"received": True, "ignored": True}), 200
 
     details = f"Render event: {event_type} | Event ID: {event_id}"
     if status:
         details += f" | Result: {status}"
-    event = queue_notification(event_type_key, title, message, details, f"render:{event_id}")
+
+    web_role = get_service_role() == "web"
+    if web_role and destination == "channel":
+        event = enqueue_remote_status_notification(
+            event_id, event_type_key, title, message, details
+        )
+    elif web_role:
+        event = {
+            "id": event_id,
+            "type": event_type_key,
+            "title": title,
+            "message": message,
+            "details": details,
+        }
+    else:
+        event = queue_notification(event_type_key, title, message, details, f"render:{event_id}")
+
     try:
         if destination == "webhook":
             if not _send_status_discord_webhook(event):
                 return jsonify({"error": "Discord status delivery is deferred until API access recovers"}), 503
-            mark_notification_delivered(event.get("id"))
-        elif destination == "channel" and get_service_role() == "web":
+            if not web_role:
+                mark_notification_delivered(event.get("id"))
+        elif destination == "channel" and web_role:
             # The Render web process has no Discord session. The Pi worker
-            # drains this shared notification queue from its status checker.
-            mark_render_event(event_id)
+            # drains this isolated queue without racing status_history writes.
+            mark_remote_render_event(event_id)
             return jsonify({"received": True, "queued": True}), 202
         elif destination == "channel":
             if not bot.is_ready() or bot.is_closed():
@@ -761,7 +791,10 @@ def receive_render_status_webhook():
     except (HTTPError, URLError, TimeoutError, ValueError, RuntimeError) as exc:
         print(f"Render status delivery failed: {type(exc).__name__}", flush=True)
         return jsonify({"error": "Discord status delivery failed; Render may retry"}), 502
-    mark_render_event(event_id)
+    if web_role:
+        mark_remote_render_event(event_id)
+    else:
+        mark_render_event(event_id)
     return jsonify({"received": True, "forwarded": True}), 200
 
 
@@ -788,7 +821,12 @@ async def _deliver_pending_status_notifications():
         mark_notification_delivered,
         suppress_notification,
     )
-    for event in get_pending_notifications(20):
+    pending_events = get_pending_notifications(20)
+    try:
+        pending_events.extend(get_remote_pending_notifications(20))
+    except Exception as queue_error:
+        print(f"Remote status notification queue unavailable: {type(queue_error).__name__}", flush=True)
+    for event in pending_events:
         # A rate-limit alert is time-sensitive. Keep it in incident history,
         # but never replay it as a stale Discord channel message after recovery.
         if event.get("type") == "rate_limited":
@@ -804,7 +842,10 @@ async def _deliver_pending_status_notifications():
             if view is None:
                 raise RuntimeError("Discord Components V2 is unavailable in this discord.py version.")
             await channel.send(view=view)
-            mark_notification_delivered(event.get("id"))
+            if event.get("_remote_queue"):
+                mark_remote_notification_delivered(event.get("id"))
+            else:
+                mark_notification_delivered(event.get("id"))
         except discord.HTTPException as exc:
             retry_after = _retry_after_from(exc) if getattr(exc, "status", None) == 429 else 0
             if retry_after > 0:
