@@ -96,3 +96,68 @@ def read_bot_heartbeat(max_age_seconds=DEFAULT_HEARTBEAT_MAX_AGE_SECONDS, now=No
         "heartbeat_age_seconds": round(age, 1),
     })
     return result
+
+
+
+def enqueue_remote_status_notification(event_id, event_type, title, message, details=None):
+    """Queue a Render lifecycle notice for the Pi bot without touching status_history."""
+    event_id = str(event_id).strip()[:120]
+    if not event_id:
+        raise ValueError("event_id is required.")
+    event = {
+        "_id": event_id,
+        "id": event_id,
+        "type": str(event_type)[:40],
+        "title": str(title)[:180],
+        "message": str(message)[:1500],
+        "details": str(details or "")[:1000],
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "delivered_at": None,
+    }
+    collection = get_shared_db().bot_runtime_notifications
+    collection.update_one({"_id": event_id}, {"$setOnInsert": event}, upsert=True)
+    return collection.find_one({"_id": event_id}) or event
+
+
+def get_remote_pending_notifications(limit=20):
+    """Return undelivered notifications queued by the web service."""
+    safe_limit = max(1, min(int(limit), 100))
+    events = get_shared_db().bot_runtime_notifications.find(
+        {"delivered_at": None}
+    ).sort("timestamp", 1).limit(safe_limit)
+    result = []
+    for event in events:
+        event.pop("_id", None)
+        event["_remote_queue"] = True
+        result.append(event)
+    return result
+
+
+def mark_remote_notification_delivered(event_id):
+    """Mark one web-originated notification delivered by the Pi worker."""
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    result = get_shared_db().bot_runtime_notifications.update_one(
+        {"_id": str(event_id), "delivered_at": None},
+        {"$set": {"delivered_at": now}},
+    )
+    return bool(result.modified_count)
+
+
+def has_remote_render_event(event_id):
+    return get_shared_db().bot_runtime_render_events.find_one(
+        {"_id": str(event_id)}
+    ) is not None
+
+
+def mark_remote_render_event(event_id):
+    event_id = str(event_id).strip()[:120]
+    if not event_id:
+        raise ValueError("event_id is required.")
+    get_shared_db().bot_runtime_render_events.update_one(
+        {"_id": event_id},
+        {"$setOnInsert": {
+            "created_at": datetime.datetime.now(datetime.timezone.utc),
+        }},
+        upsert=True,
+    )
+    return True
