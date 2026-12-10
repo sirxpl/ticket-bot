@@ -167,7 +167,7 @@ from utils.carry_applications import (
 
 from utils import blacklists, audit, pin_permissions, points
 from utils.service_runtime import (
-    get_service_role, publish_bot_heartbeat, read_bot_heartbeat,
+    get_service_role, get_shared_db, publish_bot_heartbeat, read_bot_heartbeat,
     enqueue_remote_status_notification, get_remote_pending_notifications,
     mark_remote_notification_delivered, has_remote_render_event,
     mark_remote_render_event,
@@ -4878,6 +4878,10 @@ def run_idle_sleeper():
 
 if __name__ == "__main__":
     service_role = get_service_role()
+    if service_role in {"web", "bot"}:
+        # Both split services depend on Atlas for shared control and runtime state.
+        # Fail startup rather than silently falling back to separate local files.
+        get_shared_db()
     if service_role in {"all", "bot"} and get_status_log_config()["destination"] != "disabled":
         from utils.status_history import record_process_start
         record_process_start(os.getenv("RENDER_GIT_COMMIT"))
