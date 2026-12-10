@@ -1702,17 +1702,23 @@ def _public_schedule_context():
         for day in day_names
     ]
     schedule_active = _offline_schedule_is_active(schedule=schedule)
-    api_retry_in_seconds = api_block_seconds_left()
+    bot_snapshot = _bot_status_snapshot()
+    if get_service_role() == "web":
+        api_retry_in_seconds = max(
+            0, int((bot_snapshot.get("api_block_until") or 0) - time.time())
+        )
+    else:
+        api_retry_in_seconds = api_block_seconds_left()
     return {
         "schedule_days": schedule_days,
         "schedule_timezone": schedule_timezone,
         "schedule_enabled": bool(schedule.get("enabled", False)),
         "schedule_active": schedule_active,
-        "bot_active": bool(_bot_status_snapshot().get("online")),
-        "api_blocked": api_retry_in_seconds > 0,
+        "bot_active": bool(bot_snapshot.get("online")),
+        "api_blocked": bool(bot_snapshot.get("api_blocked")) or api_retry_in_seconds > 0,
         "api_retry_in_seconds": api_retry_in_seconds,
-        "api_retry_at": api_block_until_ts(),
-        "bot_sleeping": bool(_bot_status_snapshot().get("sleeping", False)),
+        "api_retry_at": bot_snapshot.get("api_block_until") or api_block_until_ts(),
+        "bot_sleeping": bool(bot_snapshot.get("sleeping", False)),
     }
 
 
