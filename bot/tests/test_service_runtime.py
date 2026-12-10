@@ -68,6 +68,29 @@ class ServiceRuntimeTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 service_runtime.read_bot_heartbeat()
 
+    def test_remote_status_queue_is_idempotent_and_separate(self):
+        first = service_runtime.enqueue_remote_status_notification(
+            "render-event-1", "deployment", "Deploy started", "A deploy started"
+        )
+        second = service_runtime.enqueue_remote_status_notification(
+            "render-event-1", "deployment", "Deploy started", "A deploy started"
+        )
+        self.assertEqual(first["id"], second["id"])
+        self.assertEqual(self.db.bot_runtime_notifications.count_documents({}), 1)
+        self.assertEqual(self.db.status_history.count_documents({}), 0)
+        self.assertTrue(service_runtime.mark_remote_render_event("render-event-1"))
+        self.assertTrue(service_runtime.has_remote_render_event("render-event-1"))
+
+    def test_remote_notification_can_be_marked_delivered(self):
+        service_runtime.enqueue_remote_status_notification(
+            "render-event-2", "deployment", "Deploy started", "A deploy started"
+        )
+        pending = service_runtime.get_remote_pending_notifications()
+        self.assertEqual(len(pending), 1)
+        self.assertTrue(pending[0]["_remote_queue"])
+        self.assertTrue(service_runtime.mark_remote_notification_delivered("render-event-2"))
+        self.assertEqual(service_runtime.get_remote_pending_notifications(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
