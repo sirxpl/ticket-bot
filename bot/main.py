@@ -166,6 +166,9 @@ from utils.carry_applications import (
 )
 
 from utils import blacklists, audit, pin_permissions, points
+from utils.service_runtime import (
+    get_service_role, publish_bot_heartbeat, read_bot_heartbeat,
+)
 from utils.transcripts import render_preview_transcript, theme_saved_transcript
 from utils.dashboard_settings import (
     ACCESS_LISTS, DELIVERY_EVENTS, LOG_ACTIONS, get_ticket_logging_config,
@@ -743,6 +746,11 @@ def receive_render_status_webhook():
             if not _send_status_discord_webhook(event):
                 return jsonify({"error": "Discord status delivery is deferred until API access recovers"}), 503
             mark_notification_delivered(event.get("id"))
+        elif destination == "channel" and get_service_role() == "web":
+            # The Render web process has no Discord session. The Pi worker
+            # drains this shared notification queue from its status checker.
+            mark_render_event(event_id)
+            return jsonify({"received": True, "queued": True}), 202
         elif destination == "channel":
             if not bot.is_ready() or bot.is_closed():
                 return jsonify({"error": "Discord bot is offline; channel delivery is pending"}), 502
@@ -1616,34 +1624,57 @@ def guidelines():
     return render_template("guidelines.html")
 
 
-@app.route("/api/status")
-def api_status():
+def _bot_status_snapshot():
+    """Use the Pi heartbeat on Render and the live Discord client locally."""
+    if get_service_role() == "web":
+        try:
+            snapshot = read_bot_heartbeat()
+        except Exception as error:
+            app.logger.warning("Could not read Pi bot heartbeat: %s", type(error).__name__)
+            snapshot = {"online": False, "stale": True}
+        return snapshot
+
     online = bool(bot.is_ready()) and not bot.is_closed()
     latency_ms = None
     if online:
         try:
-            lat = bot.latency
-            if lat is not None and lat == lat:  # filters out NaN
-                latency_ms = round(lat * 1000)
+            latency = bot.latency
+            if latency is not None and latency == latency:
+                latency_ms = round(latency * 1000)
         except Exception:
-            latency_ms = None
-    uptime_seconds = None
-    if online and bot_ready_since:
-        uptime_seconds = round(time.time() - bot_ready_since)
-    guild_count = len(bot.guilds) if online else 0
-    api_left = api_block_seconds_left()
+            pass
+    return {
+        "online": online,
+        "stale": False,
+        "latency_ms": latency_ms,
+        "uptime_seconds": round(time.time() - bot_ready_since) if online and bot_ready_since else None,
+        "guild_count": len(bot.guilds) if online else 0,
+        "sleeping": bot_sleeping,
+        "api_blocked": api_block_seconds_left() > 0,
+        "api_block_until": api_block_until_ts(),
+    }
+
+
+@app.route("/api/status")
+def api_status():
+    snapshot = _bot_status_snapshot()
+    api_left = api_block_seconds_left() if get_service_role() != "web" else max(
+        0, int((snapshot.get("api_block_until") or 0) - time.time())
+    )
+    online = bool(snapshot.get("online"))
     return jsonify({
         "online": online and api_left <= 0,
-        "api_blocked": api_left > 0,
-        "api_block_reason": api_block_reason if api_left > 0 else None,
+        "stale": bool(snapshot.get("stale", False)),
+        "api_blocked": bool(snapshot.get("api_blocked")) or api_left > 0,
+        "api_block_reason": api_block_reason if get_service_role() != "web" and api_left > 0 else None,
         "api_retry_in_seconds": api_left or None,
-        "api_retry_at": api_block_until_ts() or None,
-        "latency_ms": latency_ms,
-        "uptime_seconds": uptime_seconds,
-        "guild_count": guild_count,
+        "api_retry_at": snapshot.get("api_block_until") or api_block_until_ts() or None,
+        "latency_ms": snapshot.get("latency_ms"),
+        "uptime_seconds": snapshot.get("uptime_seconds"),
+        "guild_count": snapshot.get("guild_count", 0) if online else 0,
         "web_disabled": web_lockdown_seconds_left() > 0,
         "retry_in_seconds": web_lockdown_seconds_left() or None,
-        "sleeping": bot_sleeping,
+        "sleeping": bool(snapshot.get("sleeping", False)),
     })
 
 
@@ -1677,7 +1708,7 @@ def _public_schedule_context():
         "schedule_timezone": schedule_timezone,
         "schedule_enabled": bool(schedule.get("enabled", False)),
         "schedule_active": schedule_active,
-        "bot_active": bool(bot.is_ready()) and not bot.is_closed(),
+        "bot_active": bool(_bot_status_snapshot().get("online")),
         "api_blocked": api_retry_in_seconds > 0,
         "api_retry_in_seconds": api_retry_in_seconds,
         "api_retry_at": api_block_until_ts(),
@@ -2125,7 +2156,7 @@ def home(page="overview"):
         status_log_destination=get_status_log_config()["destination"],
         status_log_webhook_configured=bool(get_status_log_config()["webhook_url"]),
         manual_bot_enabled=_manual_bot_enabled(),
-        bot_connected=bool(bot.is_ready()) and not bot.is_closed(),
+        bot_connected=bool(_bot_status_snapshot().get("online")),
         offline_schedule=get_offline_schedule() if page == "access-control" else {},
         globally_blocked_users=get_globally_blocked_users() if page == "access-control" else [],
         generated_unblock_link=generated_unblock_link,
@@ -3950,6 +3981,14 @@ def access_set_bot_state():
         flash("The bot control setting could not be saved. Please try again.", "danger")
         return redirect(url_for("home", page="access-control", _anchor="access-bot-controls"))
 
+    if get_service_role() == "web":
+        state = "OFF" if not enabled else "ON"
+        flash(
+            f"Bot {state} setting saved. The Raspberry Pi worker will apply it shortly.",
+            "success",
+        )
+        return redirect(url_for("home", page="access-control", _anchor="access-bot-controls"))
+
     if not enabled:
         bot_sleeping = True
         runner = _bot_runner_thread
@@ -4230,12 +4269,37 @@ def run_status_checker():
     while True:
         try:
             if bot_sleeping:
-                # Deliberate idle sleep, not an outage: don't record a check,
-                # so uptime % and incidents aren't polluted.
+                # Deliberate sleep is still published so Render can distinguish
+                # it from a Pi process that has stopped sending heartbeats.
+                publish_bot_heartbeat({
+                    "online": False,
+                    "sleeping": True,
+                    "latency_ms": None,
+                    "uptime_seconds": None,
+                    "guild_count": 0,
+                    "api_blocked": api_block_seconds_left() > 0,
+                    "api_block_until": api_block_until_ts(),
+                    "state": "sleeping",
+                })
                 time.sleep(60)
                 continue
 
             online = bool(bot.is_ready()) and not bot.is_closed()
+            try:
+                publish_bot_heartbeat({
+                    "online": online,
+                    "sleeping": False,
+                    "latency_ms": round(bot.latency * 1000) if online and bot.latency == bot.latency else None,
+                    "ready_since": bot_ready_since,
+                    "uptime_seconds": round(time.time() - bot_ready_since) if online and bot_ready_since else None,
+                    "guild_count": len(bot.guilds) if online else 0,
+                    "api_blocked": api_block_seconds_left() > 0,
+                    "api_block_until": api_block_until_ts(),
+                    "state": "online" if online else "offline",
+                    "last_error": str(last_start_error)[:300] if last_start_error else None,
+                })
+            except Exception as heartbeat_error:
+                print(f"Bot heartbeat publish failed: {type(heartbeat_error).__name__}", flush=True)
             if api_block_seconds_left() <= 0:
                 try:
                     from utils.status_history import resolve_api_block_incident
@@ -4731,7 +4795,8 @@ def run_idle_sleeper():
 
 
 if __name__ == "__main__":
-    if get_status_log_config()["destination"] != "disabled":
+    service_role = get_service_role()
+    if service_role in {"all", "bot"} and get_status_log_config()["destination"] != "disabled":
         from utils.status_history import record_process_start
         record_process_start(os.getenv("RENDER_GIT_COMMIT"))
         if get_status_log_config()["destination"] == "webhook":
@@ -4743,21 +4808,24 @@ if __name__ == "__main__":
                 except Exception as webhook_error:
                     print(f"Startup status webhook delivery failed: {type(webhook_error).__name__}", flush=True)
                     break
-    flask_thread = threading.Thread(target=run_flask, daemon=True)
-    flask_thread.start()
+    if service_role in {"all", "web"}:
+        flask_thread = threading.Thread(target=run_flask, daemon=True)
+        flask_thread.start()
+        print("🌐 Flask web service started.", flush=True)
 
-    status_thread = threading.Thread(target=run_status_checker, daemon=True)
-    status_thread.start()
+    if service_role in {"all", "bot"}:
+        status_thread = threading.Thread(target=run_status_checker, daemon=True)
+        status_thread.start()
 
-    watchdog_thread = threading.Thread(target=run_watchdog, daemon=True)
-    watchdog_thread.start()
+        watchdog_thread = threading.Thread(target=run_watchdog, daemon=True)
+        watchdog_thread.start()
 
-    idle_thread = threading.Thread(target=run_idle_sleeper, daemon=True)
-    idle_thread.start()
-    offline_schedule_thread = threading.Thread(target=run_offline_schedule_watcher, daemon=True)
-    offline_schedule_thread.start()
+        idle_thread = threading.Thread(target=run_idle_sleeper, daemon=True)
+        idle_thread.start()
+        offline_schedule_thread = threading.Thread(target=run_offline_schedule_watcher, daemon=True)
+        offline_schedule_thread.start()
 
-    if TOKEN and _manual_bot_enabled():
+    if service_role in {"all", "bot"} and TOKEN and _manual_bot_enabled():
         # Give Render and the web/status threads a short head start after every
         # deploy before opening a Discord connection. This keeps the bot
         # visibly offline for a minute while the deployment settles and avoids
@@ -4775,13 +4843,16 @@ if __name__ == "__main__":
             )
         print("▶️ Scheduling Discord startup; Flask will stay in this process.", flush=True)
         _start_bot_background(startup_delay=startup_delay)
-    elif TOKEN:
+    elif service_role in {"all", "bot"} and TOKEN:
         bot_sleeping = True
-        print("⏹️ Bot is manually disabled; dashboard and status pages remain online.", flush=True)
-    else:
-        print("❌ Error: DISCORD_BOT_TOKEN environment variable is missing.", flush=True)
+        print("⏹️ Bot is manually disabled; the web dashboard remains available.", flush=True)
+    elif service_role in {"all", "bot"}:
+        raise RuntimeError("DISCORD_BOT_TOKEN is required for SERVICE_ROLE=bot/all.")
 
-    # Keep the web/status process alive independently of the Discord worker.
+    if service_role == "web":
+        print("🌐 SERVICE_ROLE=web: Discord client will not be started.", flush=True)
+
+    # Keep the selected service process alive independently of its worker.
     # Bot OFF/ON, idle sleep, and API cooldown retries never relaunch Flask.
     while True:
         time.sleep(3600)
