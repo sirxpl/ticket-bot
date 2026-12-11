@@ -118,6 +118,29 @@ class RemoteActionQueueTests(unittest.TestCase):
         self.assertEqual(second["claimed_by"], "worker-b")
         self.assertEqual(second["attempts"], 2)
 
+    def test_expired_final_attempt_is_marked_failed_instead_of_stuck(self):
+        job = self.enqueue()
+        collection = self.db[remote_actions.COLLECTION_NAME]
+        expired = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=1)
+        collection.update_one(
+            {"_id": job["_id"]},
+            {"$set": {
+                "status": "processing",
+                "attempts": remote_actions.MAX_ATTEMPTS,
+                "claimed_by": "crashed-worker",
+                "lease_expires_at": expired,
+            }},
+        )
+
+        with patch.dict(os.environ, {"SERVICE_ROLE": "bot"}):
+            self.assertIsNone(remote_actions.claim_remote_action("replacement-worker"))
+
+        stored = collection.find_one({"_id": job["_id"]})
+        self.assertEqual(stored["status"], "failed")
+        self.assertIsNone(stored["claimed_by"])
+        self.assertIsNone(stored["lease_expires_at"])
+        self.assertIn("maximum number of attempts", stored["error"])
+
     def test_job_lookup_can_be_scoped_to_requester(self):
         job = self.enqueue()
         self.assertIsNone(remote_actions.get_remote_action(
