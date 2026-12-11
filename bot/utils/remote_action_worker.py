@@ -30,10 +30,24 @@ async def dispatch_remote_action(bot, action, payload):
         user_id = int(payload["user_id"])
         member = guild.get_member(user_id)
         if member is None:
-            member = await guild.fetch_member(user_id)
+            try:
+                member = await guild.fetch_member(user_id)
+            except Exception as exc:
+                # A missing member is a valid lookup result, not a retryable
+                # worker outage. Keep other Discord/API errors retryable.
+                import discord
+                if isinstance(exc, discord.NotFound):
+                    return {
+                        "guild_id": str(guild.id),
+                        "user_id": str(user_id),
+                        "found": False,
+                        "role_ids": [],
+                    }
+                raise
         return {
             "guild_id": str(guild.id),
             "user_id": str(member.id),
+            "found": True,
             "role_ids": [str(role.id) for role in member.roles],
         }
 
@@ -60,7 +74,7 @@ async def dispatch_remote_action(bot, action, payload):
             description=str(draft.get("description") or ""),
             category_id=int(draft["category_id"]) if draft.get("category_id") else None,
             support_role_id=int(draft["support_role_id"]) if draft.get("support_role_id") else None,
-            color=str(draft.get("color") or "#58b9ff"),
+            color=str(draft.get("embed_color") or draft.get("color") or "#58b9ff"),
             image_url=draft.get("image_url"),
             thumbnail_url=draft.get("thumbnail_url"),
             footer_text=draft.get("footer_text"),
