@@ -20,6 +20,7 @@ class ApplicationDeliveryIdempotencyTests(unittest.IsolatedAsyncioTestCase):
         bot = SimpleNamespace(get_channel=lambda channel_id: channel)
         cog = module.CarryApplicationsCog.__new__(module.CarryApplicationsCog)
         cog.bot = bot
+        cog._registered_application_ids = set()
         application = {
             "application_id": application_id,
             "user_id": "11111111111111111",
@@ -38,7 +39,7 @@ class ApplicationDeliveryIdempotencyTests(unittest.IsolatedAsyncioTestCase):
 
         kwargs = channel.send.await_args.kwargs
         self.assertEqual(kwargs["nonce"], module._delivery_nonce(application_id, "review-channel"))
-        self.assertIsNone(kwargs.get("allowed_mentions"))
+        self.assertIsNotNone(kwargs.get("allowed_mentions"))
 
     async def test_confirmation_dm_uses_stable_nonce(self):
         application_id = "application-456"
