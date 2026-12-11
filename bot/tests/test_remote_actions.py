@@ -79,6 +79,8 @@ class RemoteActionQueueTests(unittest.TestCase):
                 remote_actions.claim_remote_action("web-worker")
             with self.assertRaises(RuntimeError):
                 remote_actions.complete_remote_action(job["_id"], "web-worker", {})
+            with self.assertRaises(RuntimeError):
+                remote_actions.renew_remote_action_lease(job["_id"], "web-worker")
 
     def test_only_current_lease_owner_can_complete(self):
         job = self.enqueue()
@@ -90,6 +92,39 @@ class RemoteActionQueueTests(unittest.TestCase):
             self.assertTrue(remote_actions.complete_remote_action(
                 job["_id"], "worker-a", {"ok": True}
             ))
+
+    def test_current_owner_can_renew_active_lease(self):
+        job = self.enqueue()
+        with patch.dict(os.environ, {"SERVICE_ROLE": "bot"}):
+            claimed = remote_actions.claim_remote_action("pi-worker")
+            original_expiry = claimed["lease_expires_at"]
+            self.assertTrue(remote_actions.renew_remote_action_lease(
+                job["_id"], "pi-worker", lease_seconds=90
+            ))
+        stored = self.db[remote_actions.COLLECTION_NAME].find_one({"_id": job["_id"]})
+        self.assertGreater(stored["lease_expires_at"], original_expiry)
+
+    def test_expired_lease_cannot_be_renewed_completed_or_failed(self):
+        job = self.enqueue()
+        collection = self.db[remote_actions.COLLECTION_NAME]
+        with patch.dict(os.environ, {"SERVICE_ROLE": "bot"}):
+            remote_actions.claim_remote_action("pi-worker")
+            collection.update_one(
+                {"_id": job["_id"]},
+                {"$set": {"lease_expires_at": datetime.datetime.now(datetime.timezone.utc)
+                    - datetime.timedelta(seconds=1)}},
+            )
+            self.assertFalse(remote_actions.renew_remote_action_lease(
+                job["_id"], "pi-worker"
+            ))
+            self.assertFalse(remote_actions.complete_remote_action(
+                job["_id"], "pi-worker", {"ok": True}
+            ))
+            self.assertFalse(remote_actions.fail_remote_action(
+                job["_id"], "pi-worker", "late failure"
+            ))
+        stored = collection.find_one({"_id": job["_id"]})
+        self.assertEqual(stored["status"], "processing")
 
     def test_failed_job_is_released_for_retry(self):
         job = self.enqueue()
