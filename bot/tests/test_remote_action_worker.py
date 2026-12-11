@@ -1,0 +1,89 @@
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from utils.remote_action_worker import dispatch_remote_action
+
+
+class RemoteActionDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_get_member_roles(self):
+        member = SimpleNamespace(id=12345678901234567, roles=[SimpleNamespace(id=76543210987654321)])
+        guild = SimpleNamespace(
+            id=11111111111111111,
+            get_member=lambda user_id: member,
+            fetch_member=AsyncMock(),
+        )
+        bot = SimpleNamespace(guilds=[guild])
+        result = await dispatch_remote_action(
+            bot, "get_member_roles", {"user_id": str(member.id)}
+        )
+        self.assertEqual(result["role_ids"], [str(member.roles[0].id)])
+        guild.fetch_member.assert_not_awaited()
+
+    async def test_trial_schedule_publishes(self):
+        message = SimpleNamespace(id=22222222222222222, channel=SimpleNamespace(id=33333333333333333))
+        cog = SimpleNamespace(publish_or_update=AsyncMock(return_value=message))
+        bot = SimpleNamespace(get_cog=lambda name: cog if name == "TrialSchedule" else None)
+        result = await dispatch_remote_action(
+            bot, "publish_trial_schedule",
+            {"channel_id": "33333333333333333", "force": True},
+        )
+        self.assertEqual(result["message_id"], str(message.id))
+        cog.publish_or_update.assert_awaited_once_with(
+            channel_id=33333333333333333, force=True
+        )
+
+    async def test_ticket_panel_uses_existing_publisher(self):
+        cog = SimpleNamespace(
+            deploy_panel_from_dashboard=AsyncMock(return_value=(True, "published"))
+        )
+        bot = SimpleNamespace(get_cog=lambda name: cog if name == "TicketsCog" else None)
+        result = await dispatch_remote_action(
+            bot, "publish_ticket_panel",
+            {"channel_id": "33333333333333333", "draft": {"title": "Test panel"}},
+        )
+        self.assertEqual(result["message"], "published")
+        self.assertEqual(cog.deploy_panel_from_dashboard.await_args.kwargs["title"], "Test panel")
+
+    async def test_carry_application_notice(self):
+        cog = SimpleNamespace(process_application_notice=AsyncMock())
+        bot = SimpleNamespace(get_cog=lambda name: cog if name == "CarryApplicationsCog" else None)
+        result = await dispatch_remote_action(
+            bot, "process_application_notice", {"application_id": "a" * 32}
+        )
+        self.assertTrue(result["processed"])
+        cog.process_application_notice.assert_awaited_once_with("a" * 32)
+
+    async def test_native_pin_sync(self):
+        cog = SimpleNamespace(sync_native_pin_permissions=AsyncMock(return_value={"updated": 2, "failed": 0}))
+        bot = SimpleNamespace(get_cog=lambda name: cog if name == "TicketsCog" else None)
+        result = await dispatch_remote_action(
+            bot, "sync_native_pin_permissions", {}
+        )
+        self.assertEqual(result, {"updated": 2, "failed": 0})
+
+    async def test_points_log_delivery(self):
+        guild = SimpleNamespace(id=44444444444444444)
+        cog = SimpleNamespace(_deliver_log=AsyncMock())
+        bot = SimpleNamespace(
+            get_guild=lambda guild_id: guild,
+            get_cog=lambda name: cog if name == "PointsCog" else None,
+        )
+        result = await dispatch_remote_action(
+            bot, "deliver_points_log",
+            {"guild_id": str(guild.id), "operation": "manual_add",
+             "details": {"user_id": "55555555555555555", "amount": 5}},
+        )
+        self.assertTrue(result["delivered"])
+        cog._deliver_log.assert_awaited_once_with(
+            guild, "manual_add", user_id="55555555555555555", amount=5
+        )
+
+    async def test_unknown_action_is_rejected(self):
+        with self.assertRaises(ValueError):
+            await dispatch_remote_action(SimpleNamespace(), "arbitrary_code", {})
+
+
+if __name__ == "__main__":
+    unittest.main()
