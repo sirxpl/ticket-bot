@@ -62,10 +62,12 @@ class RemoteActionDispatchTests(unittest.IsolatedAsyncioTestCase):
         result = await dispatch_remote_action(
             bot, "publish_ticket_panel",
             {"channel_id": "33333333333333333", "draft": {"title": "Test panel"}},
+            job_id="job-panel-123",
         )
         self.assertEqual(result["message"], "published")
         self.assertEqual(cog.deploy_panel_from_dashboard.await_args.kwargs["title"], "Test panel")
         self.assertEqual(cog.deploy_panel_from_dashboard.await_args.kwargs["color"], "#58b9ff")
+        self.assertEqual(cog.deploy_panel_from_dashboard.await_args.kwargs["operation_id"], "job-panel-123")
 
     async def test_carry_application_notice(self):
         cog = SimpleNamespace(process_application_notice=AsyncMock())
@@ -110,13 +112,15 @@ class RemoteActionDispatchTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("utils.remote_action_worker.LEASE_RENEW_INTERVAL_SECONDS", 0.01),
             patch("utils.remote_action_worker.renew_remote_action_lease", return_value=True) as renew,
-            patch("utils.remote_action_worker.dispatch_remote_action", new=AsyncMock(side_effect=slow_dispatch)),
+            patch("utils.remote_action_worker.dispatch_remote_action", new=AsyncMock(side_effect=slow_dispatch)) as dispatch_mock,
         ):
+            bot = SimpleNamespace()
             result = await _dispatch_with_lease(
-                SimpleNamespace(), "job-1", "pi-worker", "test", {}
+                bot, "job-1", "pi-worker", "test", {}
             )
 
         self.assertEqual(result, {"ok": True})
+        dispatch_mock.assert_awaited_once_with(bot, "test", {}, "job-1")
         self.assertGreaterEqual(renew.call_count, 1)
 
     async def test_dispatch_is_cancelled_when_lease_is_lost(self):
