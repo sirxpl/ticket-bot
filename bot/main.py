@@ -3105,7 +3105,9 @@ def points_save_settings_route():
     remote_guild_id = None
     if get_service_role() == "web":
         try:
-            remote_guild_id = read_bot_heartbeat().get("guild_id")
+            heartbeat = read_bot_heartbeat()
+            if heartbeat.get("online") and not heartbeat.get("stale"):
+                remote_guild_id = heartbeat.get("guild_id")
         except Exception:
             app.logger.exception("Could not read the Pi guild ID for Points settings")
     guild_id = str(guild.id) if guild else str(remote_guild_id or "")
