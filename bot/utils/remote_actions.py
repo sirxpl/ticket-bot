@@ -125,8 +125,20 @@ def enqueue_remote_action(action, payload, requested_by, idempotency_key=None):
         "idempotency_key": key,
     }
     collection = get_shared_db()[COLLECTION_NAME]
-    if key:
+    def existing_or_conflict():
         existing = collection.find_one({"_id": job_id})
+        if not existing:
+            return None
+        if (
+            existing.get("action") != action
+            or existing.get("payload") != clean_payload
+            or existing.get("requested_by") != requested_by
+        ):
+            raise ValueError("This idempotency key was already used for a different request.")
+        return existing
+
+    if key:
+        existing = existing_or_conflict()
         if existing:
             return existing
     try:
@@ -134,7 +146,7 @@ def enqueue_remote_action(action, payload, requested_by, idempotency_key=None):
         return document
     except Exception:
         if key:
-            existing = collection.find_one({"_id": job_id})
+            existing = existing_or_conflict()
             if existing:
                 return existing
         raise
