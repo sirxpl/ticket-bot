@@ -38,7 +38,7 @@ async def dispatch_remote_action(bot, action, payload):
         }
 
     if action == "publish_trial_schedule":
-        cog = bot.get_cog("TrialScheduleCog")
+        cog = bot.get_cog("TrialSchedule")
         if cog is None:
             raise RuntimeError("Trial schedule cog is not loaded.")
         message = await cog.publish_or_update(
