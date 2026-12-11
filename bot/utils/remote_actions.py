@@ -205,6 +205,35 @@ def claim_remote_action(worker_id, lease_seconds=DEFAULT_LEASE_SECONDS):
     )
 
 
+def renew_remote_action_lease(job_id, worker_id, lease_seconds=DEFAULT_LEASE_SECONDS):
+    """Extend an active lease only while the caller still owns it."""
+    if get_service_role() == "web":
+        raise RuntimeError("The web service cannot renew Discord action leases.")
+    if (
+        isinstance(lease_seconds, bool)
+        or not isinstance(lease_seconds, int)
+        or not 5 <= lease_seconds <= 300
+    ):
+        raise ValueError("lease_seconds must be between 5 and 300.")
+
+    now = _now()
+    updated = get_shared_db()[COLLECTION_NAME].update_one(
+        {
+            "_id": str(job_id),
+            "status": "processing",
+            "claimed_by": str(worker_id),
+            "lease_expires_at": {"$gt": now},
+        },
+        {
+            "$set": {
+                "lease_expires_at": now + datetime.timedelta(seconds=lease_seconds),
+                "updated_at": now,
+            }
+        },
+    )
+    return bool(updated.modified_count)
+
+
 def complete_remote_action(job_id, worker_id, result=None):
     """Complete a job only when the caller still owns its current lease."""
     if get_service_role() == "web":
@@ -214,7 +243,7 @@ def complete_remote_action(job_id, worker_id, result=None):
         raise ValueError("Remote action result is too large.")
     now = _now()
     updated = get_shared_db()[COLLECTION_NAME].update_one(
-        {"_id": str(job_id), "status": "processing", "claimed_by": str(worker_id)},
+        {"_id": str(job_id), "status": "processing", "claimed_by": str(worker_id), "lease_expires_at": {"$gt": now}},
         {"$set": {
             "status": "completed",
             "result": json.loads(encoded),
@@ -229,33 +258,49 @@ def complete_remote_action(job_id, worker_id, result=None):
 
 
 def fail_remote_action(job_id, worker_id, error, retry_delay_seconds=10):
-    """Release a failed job for retry, or mark it failed after the attempt limit."""
+    """Release a failed job only while the caller still owns an active lease."""
     if get_service_role() == "web":
         raise RuntimeError("The web service cannot fail Discord actions.")
     now = _now()
     collection = get_shared_db()[COLLECTION_NAME]
-    job = collection.find_one({
-        "_id": str(job_id), "status": "processing", "claimed_by": str(worker_id)
-    })
-    if not job:
-        return False
-    exhausted = int(job.get("attempts", 0)) >= MAX_ATTEMPTS
-    fields = {
-        "status": "failed" if exhausted else "pending",
-        "error": str(error or "Remote action failed.")[:1000],
-        "updated_at": now,
-        "claimed_by": None,
-        "lease_expires_at": None,
+    owner_filter = {
+        "_id": str(job_id),
+        "status": "processing",
+        "claimed_by": str(worker_id),
+        "lease_expires_at": {"$gt": now},
     }
-    if not exhausted:
-        fields["available_at"] = now + datetime.timedelta(
-            seconds=max(1, min(int(retry_delay_seconds), 900))
-        )
-    updated = collection.update_one(
-        {"_id": str(job_id), "status": "processing", "claimed_by": str(worker_id)},
-        {"$set": fields},
+    message = str(error or "Remote action failed.")[:1000]
+
+    # Separate atomic updates keep the attempt-limit decision race-safe without
+    # relying on MongoDB update-pipeline support in the test database.
+    exhausted = collection.update_one(
+        {**owner_filter, "attempts": {"$gte": MAX_ATTEMPTS}},
+        {"$set": {
+            "status": "failed",
+            "error": message,
+            "updated_at": now,
+            "failed_at": now,
+            "claimed_by": None,
+            "lease_expires_at": None,
+        }},
     )
-    return bool(updated.modified_count)
+    if exhausted.modified_count:
+        return True
+
+    retry = collection.update_one(
+        {**owner_filter, "attempts": {"$lt": MAX_ATTEMPTS}},
+        {"$set": {
+            "status": "pending",
+            "error": message,
+            "updated_at": now,
+            "available_at": now + datetime.timedelta(
+                seconds=max(1, min(int(retry_delay_seconds), 900))
+            ),
+            "claimed_by": None,
+            "lease_expires_at": None,
+        }},
+    )
+    return bool(retry.modified_count)
 
 
 def get_remote_action(job_id, requested_by=None):
