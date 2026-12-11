@@ -2355,21 +2355,38 @@ def save_trial_schedule_route():
     save_trial_schedule_settings(update)
 
     if enabled and channel_id:
-        cog = bot.get_cog("TrialSchedule")
-        if cog:
+        if get_service_role() == "web":
             try:
-                future = asyncio.run_coroutine_threadsafe(
-                    cog.publish_or_update(channel_id=channel_id, force=True), bot.loop
+                job = _request_remote_action(
+                    "publish_trial_schedule",
+                    {"channel_id": channel_id, "force": True},
+                    wait_seconds=8,
                 )
-                message = future.result(timeout=15)
-                if message:
-                    flash("✅ Trial Schedule saved and published/updated.", "success")
+                if job.get("status") == "completed":
+                    flash("✅ Trial Schedule saved and published/updated by the Pi.", "success")
+                elif job.get("status") == "failed":
+                    flash("⚠️ Settings saved, but the Pi could not publish the Trial Schedule. Check its action status and channel permissions.", "warning")
                 else:
-                    flash("⚠️ Settings saved, but the bot could not publish the Trial Schedule. Check channel permissions.", "warning")
+                    flash("✅ Trial Schedule settings saved. Publishing has been queued for the Raspberry Pi.", "success")
             except Exception:
-                flash("⚠️ Settings saved. The bot will retry the Trial Schedule automatically.", "warning")
+                app.logger.exception("Could not queue remote Trial Schedule publishing")
+                flash("⚠️ Settings saved, but the Pi publishing request could not be queued.", "warning")
         else:
-            flash("✅ Trial Schedule settings saved. The scheduler will start when the bot cog is loaded.", "success")
+            cog = bot.get_cog("TrialSchedule")
+            if cog:
+                try:
+                    future = asyncio.run_coroutine_threadsafe(
+                        cog.publish_or_update(channel_id=channel_id, force=True), bot.loop
+                    )
+                    message = future.result(timeout=15)
+                    if message:
+                        flash("✅ Trial Schedule saved and published/updated.", "success")
+                    else:
+                        flash("⚠️ Settings saved, but the bot could not publish the Trial Schedule. Check channel permissions.", "warning")
+                except Exception:
+                    flash("⚠️ Settings saved. The bot will retry the Trial Schedule automatically.", "warning")
+            else:
+                flash("✅ Trial Schedule settings saved. The scheduler will start when the bot cog is loaded.", "success")
     else:
         flash("✅ Trial Schedule settings saved.", "success")
 
@@ -3029,34 +3046,51 @@ def deploy_ticket_panel():
     footer_text = draft["footer_text"]
     fields = draft["fields"]
 
-    cog = bot.get_cog("TicketsCog") or bot.get_cog("Tickets")
-    if cog:
-        future = asyncio.run_coroutine_threadsafe(
-            cog.deploy_panel_from_dashboard(
-                channel_id=channel_id,
-                title=title,
-                description=description,
-                category_id=category_id,
-                support_role_id=support_role_id,
-                color=embed_color,
-                image_url=image_url,
-                thumbnail_url=thumbnail_url,
-                footer_text=footer_text,
-                fields=fields,
-                components=draft.get("components") or []
-            ),
-            bot.loop
-        )
+    if get_service_role() == "web":
         try:
-            success, msg = future.result(timeout=10)
-            if success:
-                flash("🎉 Carry Panel deployed successfully!", "success")
+            job = _request_remote_action(
+                "publish_ticket_panel",
+                {"channel_id": str(channel_id), "draft": draft},
+                wait_seconds=8,
+            )
+            if job.get("status") == "completed":
+                flash("🎉 Carry Panel deployed successfully by the Raspberry Pi!", "success")
+            elif job.get("status") == "failed":
+                flash("❌ The Raspberry Pi could not deploy the panel: " + str(job.get("error") or "Unknown error"), "danger")
             else:
-                flash(f"❌ {msg}", "danger")
-        except Exception as e:
-            flash(f"❌ Error deploying panel: {e}", "danger")
+                flash("✅ Panel draft saved. Deployment has been queued for the Raspberry Pi.", "success")
+        except Exception as error:
+            app.logger.exception("Could not queue remote ticket panel deployment")
+            flash(f"❌ Could not queue panel deployment: {error}", "danger")
     else:
-        flash("❌ Ticket cog not found.", "danger")
+        cog = bot.get_cog("TicketsCog") or bot.get_cog("Tickets")
+        if cog:
+            future = asyncio.run_coroutine_threadsafe(
+                cog.deploy_panel_from_dashboard(
+                    channel_id=channel_id,
+                    title=title,
+                    description=description,
+                    category_id=category_id,
+                    support_role_id=support_role_id,
+                    color=embed_color,
+                    image_url=image_url,
+                    thumbnail_url=thumbnail_url,
+                    footer_text=footer_text,
+                    fields=fields,
+                    components=draft.get("components") or []
+                ),
+                bot.loop
+            )
+            try:
+                success, msg = future.result(timeout=10)
+                if success:
+                    flash("🎉 Carry Panel deployed successfully!", "success")
+                else:
+                    flash(f"❌ {msg}", "danger")
+            except Exception as e:
+                flash(f"❌ Error deploying panel: {e}", "danger")
+        else:
+            flash("❌ Ticket cog not found.", "danger")
 
     return redirect(url_for("home", page="carry-settings"))
 
@@ -3832,6 +3866,16 @@ def access_remove_analytics_role(role_id):
 
 
 def _queue_native_pin_sync():
+    if get_service_role() == "web":
+        try:
+            _request_remote_action(
+                "sync_native_pin_permissions", {},
+                wait_seconds=0,
+            )
+            return True
+        except Exception:
+            app.logger.exception("Could not queue remote native ticket pin synchronization")
+            return False
     if not bot.is_ready():
         return False
     cog = bot.get_cog("TicketsCog")
