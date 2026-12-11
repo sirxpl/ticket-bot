@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -2343,6 +2344,7 @@ class TicketsCog(commands.Cog):
         footer_text: str = None,
         fields: list = None,
         components: list = None,
+        operation_id: str = None,
     ):
         """Deploy the Advanced Carry panel using Discord Components V2.
 
@@ -2579,7 +2581,15 @@ class TicketsCog(commands.Cog):
 
         view = AdvancedCarryView(self.bot)
         try:
-            await channel.send(view=view)
+            send_kwargs = {"view": view}
+            if operation_id:
+                # Discord's nonce enforcement deduplicates recent retries of the
+                # same queued deployment. A normal dashboard click omits this,
+                # so intentionally deploying a new panel still sends a new one.
+                send_kwargs["nonce"] = hashlib.sha256(
+                    str(operation_id).encode("utf-8")
+                ).hexdigest()[:24]
+            await channel.send(**send_kwargs)
             return True, "Components V2 Carry Panel deployed successfully!"
         except discord.Forbidden:
             return False, "Bot lacks permission to send messages in that channel."
