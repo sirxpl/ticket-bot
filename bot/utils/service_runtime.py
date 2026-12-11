@@ -17,6 +17,7 @@ _ALLOWED_HEARTBEAT_FIELDS = {
     "ready_since",
     "uptime_seconds",
     "guild_count",
+    "guild_id",
     "sleeping",
     "api_blocked",
     "api_block_until",
