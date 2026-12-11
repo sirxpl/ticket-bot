@@ -166,6 +166,13 @@ from utils.carry_applications import (
 )
 
 from utils import blacklists, audit, pin_permissions, points
+from utils.service_runtime import (
+    get_service_role, get_shared_db, publish_bot_heartbeat, read_bot_heartbeat,
+    enqueue_remote_status_notification, get_remote_pending_notifications,
+    mark_remote_notification_delivered, has_remote_render_event,
+    mark_remote_render_event,
+)
+from utils.remote_actions import enqueue_remote_action, get_remote_action
 from utils.transcripts import render_preview_transcript, theme_saved_transcript
 from utils.dashboard_settings import (
     ACCESS_LISTS, DELIVERY_EVENTS, LOG_ACTIONS, get_ticket_logging_config,
@@ -704,8 +711,15 @@ def receive_render_status_webhook():
     if not event_id:
         return jsonify({"error": "missing event ID"}), 400
 
-    from utils.status_history import has_render_event, mark_render_event, queue_notification, mark_notification_delivered, get_pending_notifications
-    if has_render_event(event_id):
+    if get_service_role() == "web":
+        already_processed = has_remote_render_event(event_id)
+    else:
+        from utils.status_history import (
+            has_render_event, mark_render_event, queue_notification,
+            mark_notification_delivered, get_pending_notifications,
+        )
+        already_processed = has_render_event(event_id)
+    if already_processed:
         return jsonify({"received": True, "duplicate": True}), 200
 
     service_name = str(data.get("serviceName") or "Carry Ticket Bot")[:120]
@@ -731,18 +745,43 @@ def receive_render_status_webhook():
     elif event_type in event_map:
         event_type_key, title, message = event_map[event_type]
     else:
-        mark_render_event(event_id)
+        if get_service_role() == "web":
+            mark_remote_render_event(event_id)
+        else:
+            mark_render_event(event_id)
         return jsonify({"received": True, "ignored": True}), 200
 
     details = f"Render event: {event_type} | Event ID: {event_id}"
     if status:
         details += f" | Result: {status}"
-    event = queue_notification(event_type_key, title, message, details, f"render:{event_id}")
+
+    web_role = get_service_role() == "web"
+    if web_role and destination == "channel":
+        event = enqueue_remote_status_notification(
+            event_id, event_type_key, title, message, details
+        )
+    elif web_role:
+        event = {
+            "id": event_id,
+            "type": event_type_key,
+            "title": title,
+            "message": message,
+            "details": details,
+        }
+    else:
+        event = queue_notification(event_type_key, title, message, details, f"render:{event_id}")
+
     try:
         if destination == "webhook":
             if not _send_status_discord_webhook(event):
                 return jsonify({"error": "Discord status delivery is deferred until API access recovers"}), 503
-            mark_notification_delivered(event.get("id"))
+            if not web_role:
+                mark_notification_delivered(event.get("id"))
+        elif destination == "channel" and web_role:
+            # The Render web process has no Discord session. The Pi worker
+            # drains this isolated queue without racing status_history writes.
+            mark_remote_render_event(event_id)
+            return jsonify({"received": True, "queued": True}), 202
         elif destination == "channel":
             if not bot.is_ready() or bot.is_closed():
                 return jsonify({"error": "Discord bot is offline; channel delivery is pending"}), 502
@@ -753,7 +792,10 @@ def receive_render_status_webhook():
     except (HTTPError, URLError, TimeoutError, ValueError, RuntimeError) as exc:
         print(f"Render status delivery failed: {type(exc).__name__}", flush=True)
         return jsonify({"error": "Discord status delivery failed; Render may retry"}), 502
-    mark_render_event(event_id)
+    if web_role:
+        mark_remote_render_event(event_id)
+    else:
+        mark_render_event(event_id)
     return jsonify({"received": True, "forwarded": True}), 200
 
 
@@ -780,7 +822,12 @@ async def _deliver_pending_status_notifications():
         mark_notification_delivered,
         suppress_notification,
     )
-    for event in get_pending_notifications(20):
+    pending_events = get_pending_notifications(20)
+    try:
+        pending_events.extend(get_remote_pending_notifications(20))
+    except Exception as queue_error:
+        print(f"Remote status notification queue unavailable: {type(queue_error).__name__}", flush=True)
+    for event in pending_events:
         # A rate-limit alert is time-sensitive. Keep it in incident history,
         # but never replay it as a stale Discord channel message after recovery.
         if event.get("type") == "rate_limited":
@@ -796,7 +843,10 @@ async def _deliver_pending_status_notifications():
             if view is None:
                 raise RuntimeError("Discord Components V2 is unavailable in this discord.py version.")
             await channel.send(view=view)
-            mark_notification_delivered(event.get("id"))
+            if event.get("_remote_queue"):
+                mark_remote_notification_delivered(event.get("id"))
+            else:
+                mark_notification_delivered(event.get("id"))
         except discord.HTTPException as exc:
             retry_after = _retry_after_from(exc) if getattr(exc, "status", None) == 429 else 0
             if retry_after > 0:
@@ -860,6 +910,32 @@ def _manual_bot_enabled():
     except Exception:
         app.logger.exception("Could not read the manual bot control setting")
         return False
+
+
+def _request_remote_action(action, payload, requested_by=None, wait_seconds=0):
+    """Queue a bot-only action and optionally wait briefly for its result.
+
+    The requester is always the authenticated Discord user (or the applicant
+    for an application notification), so job-result reads remain scoped.
+    """
+    user = session.get("user") or {}
+    requester = str(requested_by or user.get("id") or "").strip()
+    if not requester:
+        raise ValueError("A signed-in Discord user is required for this action.")
+    queued = enqueue_remote_action(action, payload, requester)
+    job_id = str(queued.get("_id") or "")
+    if not job_id:
+        raise RuntimeError("The remote action queue did not return a job ID.")
+
+    deadline = time.monotonic() + max(0.0, float(wait_seconds or 0))
+    current = queued
+    while True:
+        current = get_remote_action(job_id, requested_by=requester) or current
+        if current.get("status") in {"completed", "failed"}:
+            return current
+        if time.monotonic() >= deadline:
+            return current
+        time.sleep(min(0.35, max(0.0, deadline - time.monotonic())))
 
 
 LOCKDOWN_ALLOWED_PATHS = {
@@ -984,6 +1060,20 @@ def get_member_role_ids(user_id):
     event for, even though they do have the role. fetch_member() is a plain
     REST call and works fine without that intent.
     """
+    if get_service_role() == "web":
+        try:
+            job = _request_remote_action(
+                "get_member_roles", {"user_id": str(user_id)}, wait_seconds=8
+            )
+            if job.get("status") == "completed":
+                return (job.get("result") or {}).get("role_ids", [])
+            app.logger.warning(
+                "Remote role lookup for user=%s did not complete (status=%s).",
+                user_id, job.get("status"),
+            )
+        except Exception:
+            app.logger.exception("Could not request remote member roles for user=%s", user_id)
+        return []
     guild = bot.guilds[0] if bot.guilds else None
     if not guild:
         return []
@@ -1181,6 +1271,16 @@ def _valid_carry_application_csrf():
 
 
 def _carry_application_member_status(user_id):
+    if get_service_role() == "web":
+        try:
+            job = _request_remote_action(
+                "get_member_roles", {"user_id": str(user_id)}, wait_seconds=8
+            )
+            if job.get("status") == "completed":
+                return bool((job.get("result") or {}).get("found", True))
+        except Exception:
+            app.logger.exception("Could not request remote applicant membership user=%s", user_id)
+        return None
     guild = bot.guilds[0] if bot.guilds else None
     if guild is None or not bot.is_ready() or bot.loop.is_closed():
         return None
@@ -1371,18 +1471,31 @@ def carry_application_submit():
 
     session.pop("carry_application_rules_user", None)
     session.pop("carry_application_rules_accepted_at", None)
-    cog = bot.get_cog("CarryApplicationsCog")
-    if cog and bot.is_ready():
+    if get_service_role() == "web":
         try:
-            asyncio.run_coroutine_threadsafe(
-                cog.process_application_notice(application["application_id"]),
-                bot.loop,
+            _request_remote_action(
+                "process_application_notice",
+                {"application_id": application["application_id"]},
+                requested_by=user["id"],
             )
-        except RuntimeError:
-            app.logger.warning(
-                "Application %s was saved; staff notification will retry when the bot reconnects.",
+        except Exception:
+            app.logger.exception(
+                "Application %s was saved; remote staff notification remains queued for retry.",
                 application["application_id"],
             )
+    else:
+        cog = bot.get_cog("CarryApplicationsCog")
+        if cog and bot.is_ready():
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    cog.process_application_notice(application["application_id"]),
+                    bot.loop,
+                )
+            except RuntimeError:
+                app.logger.warning(
+                    "Application %s was saved; staff notification will retry when the bot reconnects.",
+                    application["application_id"],
+                )
     return render_template("carry_application_submitted.html"), 201
 
 
@@ -1616,34 +1729,57 @@ def guidelines():
     return render_template("guidelines.html")
 
 
-@app.route("/api/status")
-def api_status():
+def _bot_status_snapshot():
+    """Use the Pi heartbeat on Render and the live Discord client locally."""
+    if get_service_role() == "web":
+        try:
+            snapshot = read_bot_heartbeat()
+        except Exception as error:
+            app.logger.warning("Could not read Pi bot heartbeat: %s", type(error).__name__)
+            snapshot = {"online": False, "stale": True}
+        return snapshot
+
     online = bool(bot.is_ready()) and not bot.is_closed()
     latency_ms = None
     if online:
         try:
-            lat = bot.latency
-            if lat is not None and lat == lat:  # filters out NaN
-                latency_ms = round(lat * 1000)
+            latency = bot.latency
+            if latency is not None and latency == latency:
+                latency_ms = round(latency * 1000)
         except Exception:
-            latency_ms = None
-    uptime_seconds = None
-    if online and bot_ready_since:
-        uptime_seconds = round(time.time() - bot_ready_since)
-    guild_count = len(bot.guilds) if online else 0
-    api_left = api_block_seconds_left()
+            pass
+    return {
+        "online": online,
+        "stale": False,
+        "latency_ms": latency_ms,
+        "uptime_seconds": round(time.time() - bot_ready_since) if online and bot_ready_since else None,
+        "guild_count": len(bot.guilds) if online else 0,
+        "sleeping": bot_sleeping,
+        "api_blocked": api_block_seconds_left() > 0,
+        "api_block_until": api_block_until_ts(),
+    }
+
+
+@app.route("/api/status")
+def api_status():
+    snapshot = _bot_status_snapshot()
+    api_left = api_block_seconds_left() if get_service_role() != "web" else max(
+        0, int((snapshot.get("api_block_until") or 0) - time.time())
+    )
+    online = bool(snapshot.get("online"))
     return jsonify({
         "online": online and api_left <= 0,
-        "api_blocked": api_left > 0,
-        "api_block_reason": api_block_reason if api_left > 0 else None,
+        "stale": bool(snapshot.get("stale", False)),
+        "api_blocked": bool(snapshot.get("api_blocked")) or api_left > 0,
+        "api_block_reason": api_block_reason if get_service_role() != "web" and api_left > 0 else None,
         "api_retry_in_seconds": api_left or None,
-        "api_retry_at": api_block_until_ts() or None,
-        "latency_ms": latency_ms,
-        "uptime_seconds": uptime_seconds,
-        "guild_count": guild_count,
+        "api_retry_at": snapshot.get("api_block_until") or api_block_until_ts() or None,
+        "latency_ms": snapshot.get("latency_ms"),
+        "uptime_seconds": snapshot.get("uptime_seconds"),
+        "guild_count": snapshot.get("guild_count", 0) if online else 0,
         "web_disabled": web_lockdown_seconds_left() > 0,
         "retry_in_seconds": web_lockdown_seconds_left() or None,
-        "sleeping": bot_sleeping,
+        "sleeping": bool(snapshot.get("sleeping", False)),
     })
 
 
@@ -1671,17 +1807,23 @@ def _public_schedule_context():
         for day in day_names
     ]
     schedule_active = _offline_schedule_is_active(schedule=schedule)
-    api_retry_in_seconds = api_block_seconds_left()
+    bot_snapshot = _bot_status_snapshot()
+    if get_service_role() == "web":
+        api_retry_in_seconds = max(
+            0, int((bot_snapshot.get("api_block_until") or 0) - time.time())
+        )
+    else:
+        api_retry_in_seconds = api_block_seconds_left()
     return {
         "schedule_days": schedule_days,
         "schedule_timezone": schedule_timezone,
         "schedule_enabled": bool(schedule.get("enabled", False)),
         "schedule_active": schedule_active,
-        "bot_active": bool(bot.is_ready()) and not bot.is_closed(),
-        "api_blocked": api_retry_in_seconds > 0,
+        "bot_active": bool(bot_snapshot.get("online")),
+        "api_blocked": bool(bot_snapshot.get("api_blocked")) or api_retry_in_seconds > 0,
         "api_retry_in_seconds": api_retry_in_seconds,
-        "api_retry_at": api_block_until_ts(),
-        "bot_sleeping": bot_sleeping,
+        "api_retry_at": bot_snapshot.get("api_block_until") or api_block_until_ts(),
+        "bot_sleeping": bool(bot_snapshot.get("sleeping", False)),
     }
 
 
@@ -2125,7 +2267,7 @@ def home(page="overview"):
         status_log_destination=get_status_log_config()["destination"],
         status_log_webhook_configured=bool(get_status_log_config()["webhook_url"]),
         manual_bot_enabled=_manual_bot_enabled(),
-        bot_connected=bool(bot.is_ready()) and not bot.is_closed(),
+        bot_connected=bool(_bot_status_snapshot().get("online")),
         offline_schedule=get_offline_schedule() if page == "access-control" else {},
         globally_blocked_users=get_globally_blocked_users() if page == "access-control" else [],
         generated_unblock_link=generated_unblock_link,
@@ -2213,21 +2355,38 @@ def save_trial_schedule_route():
     save_trial_schedule_settings(update)
 
     if enabled and channel_id:
-        cog = bot.get_cog("TrialSchedule")
-        if cog:
+        if get_service_role() == "web":
             try:
-                future = asyncio.run_coroutine_threadsafe(
-                    cog.publish_or_update(channel_id=channel_id, force=True), bot.loop
+                job = _request_remote_action(
+                    "publish_trial_schedule",
+                    {"channel_id": channel_id, "force": True},
+                    wait_seconds=8,
                 )
-                message = future.result(timeout=15)
-                if message:
-                    flash("✅ Trial Schedule saved and published/updated.", "success")
+                if job.get("status") == "completed":
+                    flash("✅ Trial Schedule saved and published/updated by the Pi.", "success")
+                elif job.get("status") == "failed":
+                    flash("⚠️ Settings saved, but the Pi could not publish the Trial Schedule. Check its action status and channel permissions.", "warning")
                 else:
-                    flash("⚠️ Settings saved, but the bot could not publish the Trial Schedule. Check channel permissions.", "warning")
+                    flash("✅ Trial Schedule settings saved. Publishing has been queued for the Raspberry Pi.", "success")
             except Exception:
-                flash("⚠️ Settings saved. The bot will retry the Trial Schedule automatically.", "warning")
+                app.logger.exception("Could not queue remote Trial Schedule publishing")
+                flash("⚠️ Settings saved, but the Pi publishing request could not be queued.", "warning")
         else:
-            flash("✅ Trial Schedule settings saved. The scheduler will start when the bot cog is loaded.", "success")
+            cog = bot.get_cog("TrialSchedule")
+            if cog:
+                try:
+                    future = asyncio.run_coroutine_threadsafe(
+                        cog.publish_or_update(channel_id=channel_id, force=True), bot.loop
+                    )
+                    message = future.result(timeout=15)
+                    if message:
+                        flash("✅ Trial Schedule saved and published/updated.", "success")
+                    else:
+                        flash("⚠️ Settings saved, but the bot could not publish the Trial Schedule. Check channel permissions.", "warning")
+                except Exception:
+                    flash("⚠️ Settings saved. The bot will retry the Trial Schedule automatically.", "warning")
+            else:
+                flash("✅ Trial Schedule settings saved. The scheduler will start when the bot cog is loaded.", "success")
     else:
         flash("✅ Trial Schedule settings saved.", "success")
 
@@ -2887,34 +3046,51 @@ def deploy_ticket_panel():
     footer_text = draft["footer_text"]
     fields = draft["fields"]
 
-    cog = bot.get_cog("TicketsCog") or bot.get_cog("Tickets")
-    if cog:
-        future = asyncio.run_coroutine_threadsafe(
-            cog.deploy_panel_from_dashboard(
-                channel_id=channel_id,
-                title=title,
-                description=description,
-                category_id=category_id,
-                support_role_id=support_role_id,
-                color=embed_color,
-                image_url=image_url,
-                thumbnail_url=thumbnail_url,
-                footer_text=footer_text,
-                fields=fields,
-                components=draft.get("components") or []
-            ),
-            bot.loop
-        )
+    if get_service_role() == "web":
         try:
-            success, msg = future.result(timeout=10)
-            if success:
-                flash("🎉 Carry Panel deployed successfully!", "success")
+            job = _request_remote_action(
+                "publish_ticket_panel",
+                {"channel_id": str(channel_id), "draft": draft},
+                wait_seconds=8,
+            )
+            if job.get("status") == "completed":
+                flash("🎉 Carry Panel deployed successfully by the Raspberry Pi!", "success")
+            elif job.get("status") == "failed":
+                flash("❌ The Raspberry Pi could not deploy the panel: " + str(job.get("error") or "Unknown error"), "danger")
             else:
-                flash(f"❌ {msg}", "danger")
-        except Exception as e:
-            flash(f"❌ Error deploying panel: {e}", "danger")
+                flash("✅ Panel draft saved. Deployment has been queued for the Raspberry Pi.", "success")
+        except Exception as error:
+            app.logger.exception("Could not queue remote ticket panel deployment")
+            flash(f"❌ Could not queue panel deployment: {error}", "danger")
     else:
-        flash("❌ Ticket cog not found.", "danger")
+        cog = bot.get_cog("TicketsCog") or bot.get_cog("Tickets")
+        if cog:
+            future = asyncio.run_coroutine_threadsafe(
+                cog.deploy_panel_from_dashboard(
+                    channel_id=channel_id,
+                    title=title,
+                    description=description,
+                    category_id=category_id,
+                    support_role_id=support_role_id,
+                    color=embed_color,
+                    image_url=image_url,
+                    thumbnail_url=thumbnail_url,
+                    footer_text=footer_text,
+                    fields=fields,
+                    components=draft.get("components") or []
+                ),
+                bot.loop
+            )
+            try:
+                success, msg = future.result(timeout=10)
+                if success:
+                    flash("🎉 Carry Panel deployed successfully!", "success")
+                else:
+                    flash(f"❌ {msg}", "danger")
+            except Exception as e:
+                flash(f"❌ Error deploying panel: {e}", "danger")
+        else:
+            flash("❌ Ticket cog not found.", "danger")
 
     return redirect(url_for("home", page="carry-settings"))
 
@@ -2926,15 +3102,30 @@ def points_save_settings_route():
     if not _valid_carry_application_csrf():
         abort(400, "Your Points settings form expired. Reload Access Control and try again.")
     guild = bot.guilds[0] if bot.guilds else None
+    remote_guild_id = None
+    if get_service_role() == "web":
+        try:
+            heartbeat = read_bot_heartbeat()
+            if heartbeat.get("online") and not heartbeat.get("stale"):
+                remote_guild_id = heartbeat.get("guild_id")
+        except Exception:
+            app.logger.exception("Could not read the Pi guild ID for Points settings")
+    guild_id = str(guild.id) if guild else str(remote_guild_id or "")
     try:
+        if get_service_role() == "web" and not guild_id:
+            raise ValueError("The Raspberry Pi bot must be online before Points settings can be saved.")
         command_roles = request.form.getlist("command_role_ids")
         thread_channels = request.form.getlist("thread_channel_ids")
         checker_channels = request.form.getlist("format_checker_channel_ids")
         exempt_roles = request.form.getlist("format_checker_exempt_role_ids")
         log_channel_id = request.form.get("points_log_channel_id", "").strip()
 
-        if not guild and any((thread_channels, checker_channels, command_roles, exempt_roles, log_channel_id)):
+        if not guild and get_service_role() != "web" and any((thread_channels, checker_channels, command_roles, exempt_roles, log_channel_id)):
             raise ValueError("The connected Discord server is unavailable. Try again when the bot is online.")
+        if not guild and get_service_role() == "web":
+            all_ids = thread_channels + checker_channels + ([log_channel_id] if log_channel_id else []) + command_roles + exempt_roles
+            if any(not str(value).isdigit() for value in all_ids):
+                raise ValueError("Choose valid Discord channel and role IDs.")
         if guild:
             for channel_id in thread_channels + checker_channels + ([log_channel_id] if log_channel_id else []):
                 channel = guild.get_channel(int(channel_id)) if str(channel_id).isdigit() else None
@@ -3007,28 +3198,43 @@ def points_save_settings_route():
             raise ValueError("Choose at least one channel before enabling the Format Checker.")
         if config["logging"]["enabled"] and not log_channel_id:
             raise ValueError("Choose a logging channel before enabling Discord Points Logging.")
-        saved = points.save_points_config(guild.id if guild else "global", config)
-        if guild:
+        saved = points.save_points_config(guild_id or "global", config)
+        if guild or (get_service_role() == "web" and guild_id):
             try:
                 points.record_event(
-                    guild.id, "settings_updated",
+                    guild_id, "settings_updated",
                     actor_id=session["user"]["id"],
                     actor_name=session["user"].get("username", "Dashboard"),
                     details="Gamemodes, command access, automation, or logging settings were updated.",
                 )
-                cog = bot.get_cog("PointsCog")
-                if cog and bot.loop.is_running():
-                    asyncio.run_coroutine_threadsafe(
-                        cog._deliver_log(
-                            guild, "settings_updated",
-                            actor_id=session["user"]["id"],
-                            actor_name=session["user"].get("username", "Dashboard"),
-                            details="Points dashboard settings were updated.",
-                        ),
-                        bot.loop,
+                if get_service_role() == "web":
+                    _request_remote_action(
+                        "deliver_points_log",
+                        {
+                            "guild_id": guild_id,
+                            "operation": "settings_updated",
+                            "details": {
+                                "actor_id": session["user"]["id"],
+                                "actor_name": session["user"].get("username", "Dashboard"),
+                                "details": "Points dashboard settings were updated.",
+                            },
+                        },
+                        wait_seconds=0,
                     )
+                else:
+                    cog = bot.get_cog("PointsCog")
+                    if cog and bot.loop.is_running():
+                        asyncio.run_coroutine_threadsafe(
+                            cog._deliver_log(
+                                guild, "settings_updated",
+                                actor_id=session["user"]["id"],
+                                actor_name=session["user"].get("username", "Dashboard"),
+                                details="Points dashboard settings were updated.",
+                            ),
+                            bot.loop,
+                        )
             except Exception:
-                app.logger.exception("Could not record Points settings update")
+                app.logger.exception("Could not record or queue Points settings update")
         if saved["format_checker"]["enabled"] and not bot.intents.message_content:
             flash("Points settings saved. Enable Message Content Intent in Discord and set DISCORD_MESSAGE_CONTENT_INTENT=true for Format Checker scanning.", "warning")
         else:
@@ -3690,6 +3896,16 @@ def access_remove_analytics_role(role_id):
 
 
 def _queue_native_pin_sync():
+    if get_service_role() == "web":
+        try:
+            _request_remote_action(
+                "sync_native_pin_permissions", {},
+                wait_seconds=0,
+            )
+            return True
+        except Exception:
+            app.logger.exception("Could not queue remote native ticket pin synchronization")
+            return False
     if not bot.is_ready():
         return False
     cog = bot.get_cog("TicketsCog")
@@ -3950,6 +4166,14 @@ def access_set_bot_state():
         flash("The bot control setting could not be saved. Please try again.", "danger")
         return redirect(url_for("home", page="access-control", _anchor="access-bot-controls"))
 
+    if get_service_role() == "web":
+        state = "OFF" if not enabled else "ON"
+        flash(
+            f"Bot {state} setting saved. The Raspberry Pi worker will apply it shortly.",
+            "success",
+        )
+        return redirect(url_for("home", page="access-control", _anchor="access-bot-controls"))
+
     if not enabled:
         bot_sleeping = True
         runner = _bot_runner_thread
@@ -4061,6 +4285,12 @@ async def setup_hook():
             )
 
     print(f"📦 Cog loading complete: {loaded} loaded, {failed} failed.", flush=True)
+
+    # Dashboard actions are executed only by the bot-role process. In split
+    # deployment this starts the queue consumer on the Raspberry Pi, never on Render.
+    if get_service_role() in {"all", "bot"}:
+        from utils.remote_action_worker import start_remote_action_worker
+        start_remote_action_worker(bot)
 
     # Sync application commands once per process/login, rather than on every
     # gateway reconnect. Repeated on_ready() syncs add unnecessary Discord API
@@ -4178,14 +4408,50 @@ def _offline_schedule_is_active(now=None, schedule=None):
 
 
 def run_offline_schedule_watcher():
-    """Disconnect Discord during scheduled windows while leaving Flask/status alive."""
+    """Apply shared manual ON/OFF changes and the configured offline schedule."""
     global bot_sleeping, _offline_schedule_active
+    previous_manual_enabled = _manual_bot_enabled()
+
     while True:
         time.sleep(15)
         try:
-            if not _manual_bot_enabled():
+            manual_enabled = _manual_bot_enabled()
+            schedule_active = _offline_schedule_is_active()
+
+            if manual_enabled != previous_manual_enabled:
+                previous_manual_enabled = manual_enabled
+                if not manual_enabled:
+                    bot_sleeping = True
+                    try:
+                        if bot.loop and not bot.loop.is_closed() and not bot.is_closed():
+                            asyncio.run_coroutine_threadsafe(bot.close(), bot.loop).result(timeout=30)
+                    except Exception as stop_error:
+                        print(f"Remote manual OFF disconnect failed: {stop_error}", flush=True)
+                    _queue_status_event(
+                        "sleeping", "Bot manually stopped",
+                        "An administrator turned off the Discord connection from the dashboard.",
+                        "The web dashboard remains available.",
+                        "bot_manual_off",
+                    )
+                elif schedule_active:
+                    # Preserve the scheduled pause; the schedule-end branch below
+                    # will wake the worker when the configured window finishes.
+                    bot_sleeping = True
+                    _offline_schedule_active = True
+                else:
+                    bot_sleeping = False
+                    os.environ["BOT_START_ATTEMPT"] = "0"
+                    os.environ["BOT_WAKING_FROM_SLEEP"] = "1"
+                    try:
+                        if TOKEN:
+                            _start_bot_background()
+                    except Exception as start_error:
+                        print(f"Remote manual ON could not start Discord: {start_error}", flush=True)
+
+            if not manual_enabled:
                 continue
-            active = _offline_schedule_is_active()
+
+            active = schedule_active
             if active and not _offline_schedule_active and not bot_sleeping:
                 _offline_schedule_active = True
                 bot_sleeping = True
@@ -4218,8 +4484,7 @@ def run_offline_schedule_watcher():
         except SystemExit:
             raise
         except Exception as exc:
-            print(f"Offline schedule watcher error: {exc}")
-
+            print(f"Offline schedule watcher error: {exc}", flush=True)
 
 def run_status_checker():
     """Sample bot connectivity and retry queued status notifications."""
@@ -4230,12 +4495,38 @@ def run_status_checker():
     while True:
         try:
             if bot_sleeping:
-                # Deliberate idle sleep, not an outage: don't record a check,
-                # so uptime % and incidents aren't polluted.
+                # Deliberate sleep is still published so Render can distinguish
+                # it from a Pi process that has stopped sending heartbeats.
+                publish_bot_heartbeat({
+                    "online": False,
+                    "sleeping": True,
+                    "latency_ms": None,
+                    "uptime_seconds": None,
+                    "guild_count": 0,
+                    "api_blocked": api_block_seconds_left() > 0,
+                    "api_block_until": api_block_until_ts(),
+                    "state": "sleeping",
+                })
                 time.sleep(60)
                 continue
 
             online = bool(bot.is_ready()) and not bot.is_closed()
+            try:
+                publish_bot_heartbeat({
+                    "online": online,
+                    "sleeping": False,
+                    "latency_ms": round(bot.latency * 1000) if online and bot.latency == bot.latency else None,
+                    "ready_since": bot_ready_since,
+                    "uptime_seconds": round(time.time() - bot_ready_since) if online and bot_ready_since else None,
+                    "guild_count": len(bot.guilds) if online else 0,
+                    "guild_id": str(bot.guilds[0].id) if online and bot.guilds else None,
+                    "api_blocked": api_block_seconds_left() > 0,
+                    "api_block_until": api_block_until_ts(),
+                    "state": "online" if online else "offline",
+                    "last_error": str(last_start_error)[:300] if last_start_error else None,
+                })
+            except Exception as heartbeat_error:
+                print(f"Bot heartbeat publish failed: {type(heartbeat_error).__name__}", flush=True)
             if api_block_seconds_left() <= 0:
                 try:
                     from utils.status_history import resolve_api_block_incident
@@ -4731,7 +5022,12 @@ def run_idle_sleeper():
 
 
 if __name__ == "__main__":
-    if get_status_log_config()["destination"] != "disabled":
+    service_role = get_service_role()
+    if service_role in {"web", "bot"}:
+        # Both split services depend on Atlas for shared control and runtime state.
+        # Fail startup rather than silently falling back to separate local files.
+        get_shared_db()
+    if service_role in {"all", "bot"} and get_status_log_config()["destination"] != "disabled":
         from utils.status_history import record_process_start
         record_process_start(os.getenv("RENDER_GIT_COMMIT"))
         if get_status_log_config()["destination"] == "webhook":
@@ -4743,21 +5039,24 @@ if __name__ == "__main__":
                 except Exception as webhook_error:
                     print(f"Startup status webhook delivery failed: {type(webhook_error).__name__}", flush=True)
                     break
-    flask_thread = threading.Thread(target=run_flask, daemon=True)
-    flask_thread.start()
+    if service_role in {"all", "web"}:
+        flask_thread = threading.Thread(target=run_flask, daemon=True)
+        flask_thread.start()
+        print("🌐 Flask web service started.", flush=True)
 
-    status_thread = threading.Thread(target=run_status_checker, daemon=True)
-    status_thread.start()
+    if service_role in {"all", "bot"}:
+        status_thread = threading.Thread(target=run_status_checker, daemon=True)
+        status_thread.start()
 
-    watchdog_thread = threading.Thread(target=run_watchdog, daemon=True)
-    watchdog_thread.start()
+        watchdog_thread = threading.Thread(target=run_watchdog, daemon=True)
+        watchdog_thread.start()
 
-    idle_thread = threading.Thread(target=run_idle_sleeper, daemon=True)
-    idle_thread.start()
-    offline_schedule_thread = threading.Thread(target=run_offline_schedule_watcher, daemon=True)
-    offline_schedule_thread.start()
+        idle_thread = threading.Thread(target=run_idle_sleeper, daemon=True)
+        idle_thread.start()
+        offline_schedule_thread = threading.Thread(target=run_offline_schedule_watcher, daemon=True)
+        offline_schedule_thread.start()
 
-    if TOKEN and _manual_bot_enabled():
+    if service_role in {"all", "bot"} and TOKEN and _manual_bot_enabled():
         # Give Render and the web/status threads a short head start after every
         # deploy before opening a Discord connection. This keeps the bot
         # visibly offline for a minute while the deployment settles and avoids
@@ -4775,13 +5074,16 @@ if __name__ == "__main__":
             )
         print("▶️ Scheduling Discord startup; Flask will stay in this process.", flush=True)
         _start_bot_background(startup_delay=startup_delay)
-    elif TOKEN:
+    elif service_role in {"all", "bot"} and TOKEN:
         bot_sleeping = True
-        print("⏹️ Bot is manually disabled; dashboard and status pages remain online.", flush=True)
-    else:
-        print("❌ Error: DISCORD_BOT_TOKEN environment variable is missing.", flush=True)
+        print("⏹️ Bot is manually disabled; the web dashboard remains available.", flush=True)
+    elif service_role in {"all", "bot"}:
+        raise RuntimeError("DISCORD_BOT_TOKEN is required for SERVICE_ROLE=bot/all.")
 
-    # Keep the web/status process alive independently of the Discord worker.
+    if service_role == "web":
+        print("🌐 SERVICE_ROLE=web: Discord client will not be started.", flush=True)
+
+    # Keep the selected service process alive independently of its worker.
     # Bot OFF/ON, idle sleep, and API cooldown retries never relaunch Flask.
     while True:
         time.sleep(3600)

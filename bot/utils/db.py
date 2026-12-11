@@ -45,12 +45,16 @@ def get_db():
 
     try:
         client = MongoClient(uri, serverSelectionTimeoutMS=5000)
-        try:
-            db = client.get_default_database()
-        except Exception:
-            db = None
-        if db is None:
-            db = client["ticket_bot"]
+        database_name = os.getenv("MONGODB_DATABASE")
+        if database_name:
+            db = client[database_name]
+        else:
+            try:
+                db = client.get_default_database()
+            except Exception:
+                db = None
+            if db is None:
+                db = client["ticket_bot"]
         # round-trip now so a bad URI/credentials fails fast and falls back
         client.admin.command("ping")
         _client = client

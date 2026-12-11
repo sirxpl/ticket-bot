@@ -673,7 +673,7 @@ class PointsCog(commands.Cog):
     async def include_user(self, interaction: discord.Interaction, user: discord.Member, reason: str = None):
         await self._set_exclusion(interaction, user, False, reason)
 
-    async def _deliver_log(self, guild, action, **fields):
+    async def _deliver_log(self, guild, action, _raise_errors=False, **fields):
         try:
             config = await asyncio.to_thread(points.get_points_config, guild.id)
             logging_config = config.get("logging") or {}
@@ -721,6 +721,8 @@ class PointsCog(commands.Cog):
             await channel.send(view=view, allowed_mentions=discord.AllowedMentions.none())
         except Exception:
             logger.exception("Could not deliver Points Components V2 log for action=%s", action)
+            if _raise_errors:
+                raise
 
     async def _record_and_log(self, guild, action, **fields):
         try:
