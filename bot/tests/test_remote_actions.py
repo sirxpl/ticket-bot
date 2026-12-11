@@ -49,6 +49,16 @@ class RemoteActionQueueTests(unittest.TestCase):
         self.assertEqual(first["_id"], second["_id"])
         self.assertEqual(self.db[remote_actions.COLLECTION_NAME].count_documents({}), 1)
 
+    def test_idempotency_key_cannot_be_reused_for_another_request(self):
+        self.enqueue(idempotency_key="fixed-key")
+        with self.assertRaises(ValueError):
+            self.enqueue(
+                action="get_member_roles",
+                payload={"user_id": "111111111111111111"},
+                requested_by="987654321098765432",
+                idempotency_key="fixed-key",
+            )
+
     def test_bot_claims_pending_job_and_completes_it(self):
         job = self.enqueue()
         with patch.dict(os.environ, {"SERVICE_ROLE": "bot"}):
