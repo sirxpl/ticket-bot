@@ -162,7 +162,28 @@ def claim_remote_action(worker_id, lease_seconds=DEFAULT_LEASE_SECONDS):
     if isinstance(lease_seconds, bool) or not isinstance(lease_seconds, int) or not 5 <= lease_seconds <= 300:
         raise ValueError("lease_seconds must be between 5 and 300.")
     now = _now()
-    return get_shared_db()[COLLECTION_NAME].find_one_and_update(
+    collection = get_shared_db()[COLLECTION_NAME]
+
+    # A worker may crash during its final permitted attempt. Such a job is
+    # no longer claimable, so explicitly close it once its lease expires
+    # instead of leaving it stuck in "processing" forever.
+    collection.update_many(
+        {
+            "status": "processing",
+            "attempts": {"$gte": MAX_ATTEMPTS},
+            "lease_expires_at": {"$lte": now},
+        },
+        {"$set": {
+            "status": "failed",
+            "error": "Worker lease expired after the maximum number of attempts.",
+            "updated_at": now,
+            "failed_at": now,
+            "claimed_by": None,
+            "lease_expires_at": None,
+        }},
+    )
+
+    return collection.find_one_and_update(
         {
             "attempts": {"$lt": MAX_ATTEMPTS},
             "$or": [
