@@ -1,7 +1,7 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from utils.remote_action_worker import dispatch_remote_action
 
@@ -20,6 +20,23 @@ class RemoteActionDispatchTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result["role_ids"], [str(member.roles[0].id)])
         guild.fetch_member.assert_not_awaited()
+
+    async def test_missing_member_is_a_normal_lookup_result(self):
+        class FakeNotFound(Exception):
+            pass
+
+        guild = SimpleNamespace(
+            id=11111111111111111,
+            get_member=lambda user_id: None,
+            fetch_member=AsyncMock(side_effect=FakeNotFound("not found")),
+        )
+        bot = SimpleNamespace(guilds=[guild])
+        with patch("discord.NotFound", FakeNotFound):
+            result = await dispatch_remote_action(
+                bot, "get_member_roles", {"user_id": "12345678901234567"}
+            )
+        self.assertFalse(result["found"])
+        self.assertEqual(result["role_ids"], [])
 
     async def test_trial_schedule_publishes(self):
         message = SimpleNamespace(id=22222222222222222, channel=SimpleNamespace(id=33333333333333333))
@@ -45,6 +62,7 @@ class RemoteActionDispatchTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result["message"], "published")
         self.assertEqual(cog.deploy_panel_from_dashboard.await_args.kwargs["title"], "Test panel")
+        self.assertEqual(cog.deploy_panel_from_dashboard.await_args.kwargs["color"], "#58b9ff")
 
     async def test_carry_application_notice(self):
         cog = SimpleNamespace(process_application_notice=AsyncMock())
