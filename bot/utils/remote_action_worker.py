@@ -11,10 +11,12 @@ from utils.remote_actions import (
     claim_remote_action,
     complete_remote_action,
     fail_remote_action,
+    renew_remote_action_lease,
 )
 
 POLL_SECONDS = 2
 LEASE_SECONDS = 45
+LEASE_RENEW_INTERVAL_SECONDS = 15
 
 
 def _worker_id():
@@ -126,6 +128,47 @@ async def dispatch_remote_action(bot, action, payload):
     raise ValueError(f"Unsupported remote action: {action}")
 
 
+async def _renew_remote_action_lease_loop(job_id, worker_id):
+    """Keep a claimed job alive until dispatch finishes or ownership is lost."""
+    while True:
+        await asyncio.sleep(LEASE_RENEW_INTERVAL_SECONDS)
+        renewed = await asyncio.to_thread(
+            renew_remote_action_lease, job_id, worker_id, LEASE_SECONDS
+        )
+        if not renewed:
+            raise RuntimeError("Remote action lease was lost while dispatching.")
+
+
+async def _dispatch_with_lease(bot, job_id, worker_id, action, payload):
+    """Run an action alongside its lease heartbeat, cancelling on lease loss."""
+    dispatch_task = asyncio.create_task(
+        dispatch_remote_action(bot, action, payload),
+        name=f"remote-action-dispatch-{job_id}",
+    )
+    renewal_task = asyncio.create_task(
+        _renew_remote_action_lease_loop(job_id, worker_id),
+        name=f"remote-action-lease-{job_id}",
+    )
+    try:
+        done, _ = await asyncio.wait(
+            {dispatch_task, renewal_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        # If both finish together, lease loss takes precedence over completion.
+        if renewal_task in done:
+            await renewal_task
+        renewal_task.cancel()
+        await asyncio.gather(renewal_task, return_exceptions=True)
+        return await dispatch_task
+    finally:
+        for task in (dispatch_task, renewal_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(
+            dispatch_task, renewal_task, return_exceptions=True
+        )
+
+
 async def run_remote_action_worker(bot):
     """Poll the shared queue until the Discord client closes."""
     worker_id = _worker_id()
@@ -143,8 +186,12 @@ async def run_remote_action_worker(bot):
 
             job_id = str(job.get("_id") or "")
             try:
-                result = await dispatch_remote_action(
-                    bot, job.get("action"), job.get("payload") or {}
+                result = await _dispatch_with_lease(
+                    bot,
+                    job_id,
+                    worker_id,
+                    job.get("action"),
+                    job.get("payload") or {},
                 )
                 saved = await asyncio.to_thread(
                     complete_remote_action, job_id, worker_id, result
@@ -156,18 +203,25 @@ async def run_remote_action_worker(bot):
             except Exception as exc:
                 attempts = int(job.get("attempts") or 1)
                 delay = min(300, 5 * (2 ** max(0, attempts - 1)))
-                await asyncio.to_thread(
+                released = await asyncio.to_thread(
                     fail_remote_action,
                     job_id,
                     worker_id,
                     f"{type(exc).__name__}: {exc}",
                     delay,
                 )
-                print(
-                    f"⚠️ Remote action {job_id} ({job.get('action')}) failed; "
-                    f"attempt {attempts}, retry in {delay}s: {type(exc).__name__}: {exc}",
-                    flush=True,
-                )
+                if released:
+                    print(
+                        f"⚠️ Remote action {job_id} ({job.get('action')}) failed; "
+                        f"attempt {attempts}, retry in {delay}s: {type(exc).__name__}: {exc}",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"⚠️ Remote action {job_id} could not be marked failed because "
+                        "its lease is no longer active.",
+                        flush=True,
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
