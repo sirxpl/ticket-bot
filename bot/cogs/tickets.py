@@ -2584,8 +2584,9 @@ class TicketsCog(commands.Cog):
             send_kwargs = {"view": view}
             if operation_id:
                 # Discord's nonce enforcement deduplicates recent retries of the
-                # same queued deployment. A normal dashboard click omits this,
-                # so intentionally deploying a new panel still sends a new one.
+                # same queued deployment while the nonce is retained ephemerally.
+                # This is not durable exactly-once delivery after a long outage.
+                # A normal dashboard click omits it, so a new deployment stays new.
                 send_kwargs["nonce"] = hashlib.sha256(
                     str(operation_id).encode("utf-8")
                 ).hexdigest()[:24]
