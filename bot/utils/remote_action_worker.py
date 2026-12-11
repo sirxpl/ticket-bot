@@ -95,7 +95,18 @@ async def dispatch_remote_action(bot, action, payload):
         if cog is None:
             raise RuntimeError("Points cog is not loaded.")
         details = payload.get("details") or {}
-        await cog._deliver_log(guild, payload["operation"], _raise_errors=True, **details)
+        allowed_fields = {
+            "user_id", "username", "amount", "points_after", "gamemode",
+            "ticket_number", "thread_id", "actor_id", "actor_name",
+            "reason", "details",
+        }
+        clean_details = {
+            key: value for key, value in details.items()
+            if key in allowed_fields
+        }
+        await cog._deliver_log(
+            guild, payload["operation"], _raise_errors=True, **clean_details
+        )
         return {"guild_id": str(guild.id), "operation": payload["operation"], "delivered": True}
 
     raise ValueError(f"Unsupported remote action: {action}")
