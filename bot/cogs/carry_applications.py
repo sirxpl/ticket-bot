@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import hashlib
 import logging
 import time
 
@@ -33,6 +34,12 @@ ANSWER_LABELS = (
     ("understands_terms", "Understands the no-rewards policy"),
     ("strategy_rating", "Game strategy experience (1-10)"),
 )
+
+
+def _delivery_nonce(application_id, purpose):
+    """Return a stable Discord nonce for retryable application deliveries."""
+    value = f"carry-application:{application_id}:{purpose}"
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:24]
 
 
 def _review_url(application_id):
@@ -547,6 +554,7 @@ class CarryApplicationsCog(commands.Cog):
         view.add_item(container)
         await recipient.send(
             view=view,
+            nonce=_delivery_nonce(application["application_id"], "confirmation-dm"),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -622,6 +630,7 @@ class CarryApplicationsCog(commands.Cog):
                         application=application,
                         include_answers=False,
                     ),
+                    nonce=_delivery_nonce(application["application_id"], "review-channel"),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 update_application_notification(
@@ -648,6 +657,7 @@ class CarryApplicationsCog(commands.Cog):
                     review_url,
                     application=application,
                 ),
+                nonce=_delivery_nonce(application["application_id"], "review-channel"),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             update_application_notification(
