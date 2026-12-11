@@ -3102,15 +3102,28 @@ def points_save_settings_route():
     if not _valid_carry_application_csrf():
         abort(400, "Your Points settings form expired. Reload Access Control and try again.")
     guild = bot.guilds[0] if bot.guilds else None
+    remote_guild_id = None
+    if get_service_role() == "web":
+        try:
+            remote_guild_id = read_bot_heartbeat().get("guild_id")
+        except Exception:
+            app.logger.exception("Could not read the Pi guild ID for Points settings")
+    guild_id = str(guild.id) if guild else str(remote_guild_id or "")
     try:
+        if get_service_role() == "web" and not guild_id:
+            raise ValueError("The Raspberry Pi bot must be online before Points settings can be saved.")
         command_roles = request.form.getlist("command_role_ids")
         thread_channels = request.form.getlist("thread_channel_ids")
         checker_channels = request.form.getlist("format_checker_channel_ids")
         exempt_roles = request.form.getlist("format_checker_exempt_role_ids")
         log_channel_id = request.form.get("points_log_channel_id", "").strip()
 
-        if not guild and any((thread_channels, checker_channels, command_roles, exempt_roles, log_channel_id)):
+        if not guild and get_service_role() != "web" and any((thread_channels, checker_channels, command_roles, exempt_roles, log_channel_id)):
             raise ValueError("The connected Discord server is unavailable. Try again when the bot is online.")
+        if not guild and get_service_role() == "web":
+            all_ids = thread_channels + checker_channels + ([log_channel_id] if log_channel_id else []) + command_roles + exempt_roles
+            if any(not str(value).isdigit() for value in all_ids):
+                raise ValueError("Choose valid Discord channel and role IDs.")
         if guild:
             for channel_id in thread_channels + checker_channels + ([log_channel_id] if log_channel_id else []):
                 channel = guild.get_channel(int(channel_id)) if str(channel_id).isdigit() else None
@@ -3183,28 +3196,43 @@ def points_save_settings_route():
             raise ValueError("Choose at least one channel before enabling the Format Checker.")
         if config["logging"]["enabled"] and not log_channel_id:
             raise ValueError("Choose a logging channel before enabling Discord Points Logging.")
-        saved = points.save_points_config(guild.id if guild else "global", config)
-        if guild:
+        saved = points.save_points_config(guild_id or "global", config)
+        if guild or (get_service_role() == "web" and guild_id):
             try:
                 points.record_event(
-                    guild.id, "settings_updated",
+                    guild_id, "settings_updated",
                     actor_id=session["user"]["id"],
                     actor_name=session["user"].get("username", "Dashboard"),
                     details="Gamemodes, command access, automation, or logging settings were updated.",
                 )
-                cog = bot.get_cog("PointsCog")
-                if cog and bot.loop.is_running():
-                    asyncio.run_coroutine_threadsafe(
-                        cog._deliver_log(
-                            guild, "settings_updated",
-                            actor_id=session["user"]["id"],
-                            actor_name=session["user"].get("username", "Dashboard"),
-                            details="Points dashboard settings were updated.",
-                        ),
-                        bot.loop,
+                if get_service_role() == "web":
+                    _request_remote_action(
+                        "deliver_points_log",
+                        {
+                            "guild_id": guild_id,
+                            "operation": "settings_updated",
+                            "details": {
+                                "actor_id": session["user"]["id"],
+                                "actor_name": session["user"].get("username", "Dashboard"),
+                                "details": "Points dashboard settings were updated.",
+                            },
+                        },
+                        wait_seconds=0,
                     )
+                else:
+                    cog = bot.get_cog("PointsCog")
+                    if cog and bot.loop.is_running():
+                        asyncio.run_coroutine_threadsafe(
+                            cog._deliver_log(
+                                guild, "settings_updated",
+                                actor_id=session["user"]["id"],
+                                actor_name=session["user"].get("username", "Dashboard"),
+                                details="Points dashboard settings were updated.",
+                            ),
+                            bot.loop,
+                        )
             except Exception:
-                app.logger.exception("Could not record Points settings update")
+                app.logger.exception("Could not record or queue Points settings update")
         if saved["format_checker"]["enabled"] and not bot.intents.message_content:
             flash("Points settings saved. Enable Message Content Intent in Discord and set DISCORD_MESSAGE_CONTENT_INTENT=true for Format Checker scanning.", "warning")
         else:
@@ -4489,6 +4517,7 @@ def run_status_checker():
                     "ready_since": bot_ready_since,
                     "uptime_seconds": round(time.time() - bot_ready_since) if online and bot_ready_since else None,
                     "guild_count": len(bot.guilds) if online else 0,
+                    "guild_id": str(bot.guilds[0].id) if online and bot.guilds else None,
                     "api_blocked": api_block_seconds_left() > 0,
                     "api_block_until": api_block_until_ts(),
                     "state": "online" if online else "offline",
