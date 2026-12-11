@@ -77,7 +77,8 @@ class RemoteActionDispatchTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(result["delivered"])
         cog._deliver_log.assert_awaited_once_with(
-            guild, "manual_add", user_id="55555555555555555", amount=5
+            guild, "manual_add", _raise_errors=True,
+            user_id="55555555555555555", amount=5
         )
 
     async def test_unknown_action_is_rejected(self):
