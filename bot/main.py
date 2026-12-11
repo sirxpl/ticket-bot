@@ -172,6 +172,7 @@ from utils.service_runtime import (
     mark_remote_notification_delivered, has_remote_render_event,
     mark_remote_render_event,
 )
+from utils.remote_actions import enqueue_remote_action, get_remote_action
 from utils.transcripts import render_preview_transcript, theme_saved_transcript
 from utils.dashboard_settings import (
     ACCESS_LISTS, DELIVERY_EVENTS, LOG_ACTIONS, get_ticket_logging_config,
@@ -911,6 +912,32 @@ def _manual_bot_enabled():
         return False
 
 
+def _request_remote_action(action, payload, requested_by=None, wait_seconds=0):
+    """Queue a bot-only action and optionally wait briefly for its result.
+
+    The requester is always the authenticated Discord user (or the applicant
+    for an application notification), so job-result reads remain scoped.
+    """
+    user = session.get("user") or {}
+    requester = str(requested_by or user.get("id") or "").strip()
+    if not requester:
+        raise ValueError("A signed-in Discord user is required for this action.")
+    queued = enqueue_remote_action(action, payload, requester)
+    job_id = str(queued.get("_id") or "")
+    if not job_id:
+        raise RuntimeError("The remote action queue did not return a job ID.")
+
+    deadline = time.monotonic() + max(0.0, float(wait_seconds or 0))
+    current = queued
+    while True:
+        current = get_remote_action(job_id, requested_by=requester) or current
+        if current.get("status") in {"completed", "failed"}:
+            return current
+        if time.monotonic() >= deadline:
+            return current
+        time.sleep(min(0.35, max(0.0, deadline - time.monotonic())))
+
+
 LOCKDOWN_ALLOWED_PATHS = {
     "/status", "/downtime", "/api/status", "/api/status-history",
     "/docs", "/rules", "/guidelines", "/privacy", "/terms", "/login", "/callback",
@@ -1033,6 +1060,20 @@ def get_member_role_ids(user_id):
     event for, even though they do have the role. fetch_member() is a plain
     REST call and works fine without that intent.
     """
+    if get_service_role() == "web":
+        try:
+            job = _request_remote_action(
+                "get_member_roles", {"user_id": str(user_id)}, wait_seconds=8
+            )
+            if job.get("status") == "completed":
+                return (job.get("result") or {}).get("role_ids", [])
+            app.logger.warning(
+                "Remote role lookup for user=%s did not complete (status=%s).",
+                user_id, job.get("status"),
+            )
+        except Exception:
+            app.logger.exception("Could not request remote member roles for user=%s", user_id)
+        return []
     guild = bot.guilds[0] if bot.guilds else None
     if not guild:
         return []
@@ -1230,6 +1271,16 @@ def _valid_carry_application_csrf():
 
 
 def _carry_application_member_status(user_id):
+    if get_service_role() == "web":
+        try:
+            job = _request_remote_action(
+                "get_member_roles", {"user_id": str(user_id)}, wait_seconds=8
+            )
+            if job.get("status") == "completed":
+                return bool((job.get("result") or {}).get("found", True))
+        except Exception:
+            app.logger.exception("Could not request remote applicant membership user=%s", user_id)
+        return None
     guild = bot.guilds[0] if bot.guilds else None
     if guild is None or not bot.is_ready() or bot.loop.is_closed():
         return None
@@ -1420,18 +1471,31 @@ def carry_application_submit():
 
     session.pop("carry_application_rules_user", None)
     session.pop("carry_application_rules_accepted_at", None)
-    cog = bot.get_cog("CarryApplicationsCog")
-    if cog and bot.is_ready():
+    if get_service_role() == "web":
         try:
-            asyncio.run_coroutine_threadsafe(
-                cog.process_application_notice(application["application_id"]),
-                bot.loop,
+            _request_remote_action(
+                "process_application_notice",
+                {"application_id": application["application_id"]},
+                requested_by=user["id"],
             )
-        except RuntimeError:
-            app.logger.warning(
-                "Application %s was saved; staff notification will retry when the bot reconnects.",
+        except Exception:
+            app.logger.exception(
+                "Application %s was saved; remote staff notification remains queued for retry.",
                 application["application_id"],
             )
+    else:
+        cog = bot.get_cog("CarryApplicationsCog")
+        if cog and bot.is_ready():
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    cog.process_application_notice(application["application_id"]),
+                    bot.loop,
+                )
+            except RuntimeError:
+                app.logger.warning(
+                    "Application %s was saved; staff notification will retry when the bot reconnects.",
+                    application["application_id"],
+                )
     return render_template("carry_application_submitted.html"), 201
 
 
