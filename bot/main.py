@@ -4148,6 +4148,12 @@ async def setup_hook():
 
     print(f"📦 Cog loading complete: {loaded} loaded, {failed} failed.", flush=True)
 
+    # Dashboard actions are executed only by the bot-role process. In split
+    # deployment this starts the queue consumer on the Raspberry Pi, never on Render.
+    if get_service_role() in {"all", "bot"}:
+        from utils.remote_action_worker import start_remote_action_worker
+        start_remote_action_worker(bot)
+
     # Sync application commands once per process/login, rather than on every
     # gateway reconnect. Repeated on_ready() syncs add unnecessary Discord API
     # traffic and can amplify rate-limit pressure during reconnects.
