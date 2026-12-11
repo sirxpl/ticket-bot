@@ -23,7 +23,7 @@ def _worker_id():
     return f"{socket.gethostname()}:{os.getpid()}"[:100]
 
 
-async def dispatch_remote_action(bot, action, payload):
+async def dispatch_remote_action(bot, action, payload, job_id=None):
     """Execute one validated action using the already-running Discord client."""
     if action == "get_member_roles":
         if not bot.guilds:
@@ -82,6 +82,7 @@ async def dispatch_remote_action(bot, action, payload):
             footer_text=draft.get("footer_text"),
             fields=draft.get("fields") if isinstance(draft.get("fields"), list) else [],
             components=draft.get("components") if isinstance(draft.get("components"), list) else [],
+            operation_id=job_id,
         )
         if not isinstance(outcome, tuple) or len(outcome) != 2:
             raise RuntimeError("Ticket panel publisher returned an unexpected result.")
@@ -142,7 +143,7 @@ async def _renew_remote_action_lease_loop(job_id, worker_id):
 async def _dispatch_with_lease(bot, job_id, worker_id, action, payload):
     """Run an action alongside its lease heartbeat, cancelling on lease loss."""
     dispatch_task = asyncio.create_task(
-        dispatch_remote_action(bot, action, payload),
+        dispatch_remote_action(bot, action, payload, job_id),
         name=f"remote-action-dispatch-{job_id}",
     )
     renewal_task = asyncio.create_task(
