@@ -3,7 +3,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from utils.remote_action_worker import dispatch_remote_action
+from utils.remote_action_worker import (
+    _dispatch_with_lease,
+    dispatch_remote_action,
+)
 
 
 class RemoteActionDispatchTests(unittest.IsolatedAsyncioTestCase):
@@ -98,6 +101,48 @@ class RemoteActionDispatchTests(unittest.IsolatedAsyncioTestCase):
             guild, "manual_add", _raise_errors=True,
             user_id="55555555555555555", amount=5
         )
+
+    async def test_dispatch_renews_lease_while_action_runs(self):
+        async def slow_dispatch(*args):
+            await asyncio.sleep(0.04)
+            return {"ok": True}
+
+        with (
+            patch("utils.remote_action_worker.LEASE_RENEW_INTERVAL_SECONDS", 0.01),
+            patch("utils.remote_action_worker.renew_remote_action_lease", return_value=True) as renew,
+            patch("utils.remote_action_worker.dispatch_remote_action", new=AsyncMock(side_effect=slow_dispatch)),
+        ):
+            result = await _dispatch_with_lease(
+                SimpleNamespace(), "job-1", "pi-worker", "test", {}
+            )
+
+        self.assertEqual(result, {"ok": True})
+        self.assertGreaterEqual(renew.call_count, 1)
+
+    async def test_dispatch_is_cancelled_when_lease_is_lost(self):
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def slow_dispatch(*args):
+            started.set()
+            try:
+                await asyncio.sleep(1)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        with (
+            patch("utils.remote_action_worker.LEASE_RENEW_INTERVAL_SECONDS", 0.01),
+            patch("utils.remote_action_worker.renew_remote_action_lease", return_value=False),
+            patch("utils.remote_action_worker.dispatch_remote_action", new=AsyncMock(side_effect=slow_dispatch)),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "lease was lost"):
+                await _dispatch_with_lease(
+                    SimpleNamespace(), "job-2", "pi-worker", "test", {}
+                )
+
+        self.assertTrue(started.is_set())
+        self.assertTrue(cancelled.is_set())
 
     async def test_unknown_action_is_rejected(self):
         with self.assertRaises(ValueError):
