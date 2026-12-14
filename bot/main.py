@@ -3223,6 +3223,8 @@ def points_save_settings_route():
             raise ValueError("Choose at least one channel before enabling the Format Checker.")
         if config["logging"]["enabled"] and not log_channel_id:
             raise ValueError("Choose a logging channel before enabling Discord Points Logging.")
+        if get_service_role() == "web":
+            get_shared_db()
         saved = points.save_points_config(guild_id or "global", config)
         if guild or (get_service_role() == "web" and guild_id):
             try:
