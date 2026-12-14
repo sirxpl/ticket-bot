@@ -37,6 +37,12 @@ class RemoteActionQueueTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.enqueue(action="execute_python", payload={"code": "print(1)"})
 
+    def test_guild_metadata_action_accepts_only_empty_payload(self):
+        job = self.enqueue(action="get_guild_metadata", payload={})
+        self.assertEqual(job["payload"], {})
+        with self.assertRaises(ValueError):
+            self.enqueue(action="get_guild_metadata", payload={"guild_id": "123"})
+
     def test_payload_is_validated_and_normalized(self):
         job = self.enqueue(payload={"user_id": "123456789012345678", "extra": "ignored"})
         self.assertEqual(job["payload"], {"user_id": "123456789012345678"})
