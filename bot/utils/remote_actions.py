@@ -45,6 +45,13 @@ def _snowflake(value, field):
     return value
 
 
+def _reject_unexpected_keys(payload, allowed, action):
+    unexpected = set(payload) - set(allowed)
+    if unexpected:
+        names = ", ".join(sorted(str(key) for key in unexpected))
+        raise ValueError(f"Unexpected field(s) for {action}: {names}.")
+
+
 def validate_action(action, payload):
     """Return a normalized payload for a strictly allowlisted operation."""
     action = str(action or "").strip()
@@ -54,18 +61,22 @@ def validate_action(action, payload):
         raise ValueError("Remote action payload must be an object.")
 
     if action == "get_member_roles":
+        _reject_unexpected_keys(payload, {"user_id"}, action)
         return {"user_id": _snowflake(payload.get("user_id"), "user_id")}
 
     if action == "get_guild_metadata":
+        _reject_unexpected_keys(payload, set(), action)
         return {}
 
     if action == "publish_trial_schedule":
+        _reject_unexpected_keys(payload, {"channel_id", "force"}, action)
         return {
             "channel_id": _snowflake(payload.get("channel_id"), "channel_id"),
             "force": bool(payload.get("force", True)),
         }
 
     if action == "publish_ticket_panel":
+        _reject_unexpected_keys(payload, {"channel_id", "draft"}, action)
         channel_id = _snowflake(payload.get("channel_id"), "channel_id")
         draft = payload.get("draft")
         if not isinstance(draft, dict):
@@ -76,15 +87,18 @@ def validate_action(action, payload):
         return {"channel_id": channel_id, "draft": draft}
 
     if action == "process_application_notice":
+        _reject_unexpected_keys(payload, {"application_id"}, action)
         application_id = str(payload.get("application_id") or "").strip().lower()
         if not _APPLICATION_ID.fullmatch(application_id):
             raise ValueError("application_id is invalid.")
         return {"application_id": application_id}
 
     if action == "sync_native_pin_permissions":
+        _reject_unexpected_keys(payload, set(), action)
         return {}
 
     if action == "deliver_points_log":
+        _reject_unexpected_keys(payload, {"guild_id", "operation", "details"}, action)
         guild_id = _snowflake(payload.get("guild_id"), "guild_id")
         operation = str(payload.get("operation") or "").strip()
         if operation not in {"manual_add", "manual_subtract", "manual_set", "settings_updated"}:
