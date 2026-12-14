@@ -954,12 +954,14 @@ def _dashboard_guild():
         channels = [SimpleNamespace(**item) for item in data.get("channels", [])]
         categories = [SimpleNamespace(**item) for item in data.get("categories", [])]
         role_map = {int(role.id): role for role in roles}
+        channel_map = {int(channel.id): channel for channel in channels}
         icon_url = data.get("icon_url")
         return SimpleNamespace(
             id=guild_id, name=str(data.get("name") or "Discord Server"),
             icon=SimpleNamespace(url=icon_url) if icon_url else None,
             roles=roles, text_channels=channels, categories=categories, members=[],
             get_role=lambda role_id: role_map.get(int(role_id)),
+            get_channel=lambda channel_id: channel_map.get(int(channel_id)),
             get_member=lambda member_id: None,
         )
     except Exception:
@@ -3132,16 +3134,8 @@ def deploy_ticket_panel():
 def points_save_settings_route():
     if not _valid_carry_application_csrf():
         abort(400, "Your Points settings form expired. Reload Access Control and try again.")
-    guild = bot.guilds[0] if bot.guilds else None
-    remote_guild_id = None
-    if get_service_role() == "web":
-        try:
-            heartbeat = read_bot_heartbeat()
-            if heartbeat.get("online") and not heartbeat.get("stale"):
-                remote_guild_id = heartbeat.get("guild_id")
-        except Exception:
-            app.logger.exception("Could not read the Pi guild ID for Points settings")
-    guild_id = str(guild.id) if guild else str(remote_guild_id or "")
+    guild = _dashboard_guild()
+    guild_id = str(guild.id) if guild else ""
     try:
         if get_service_role() == "web" and not guild_id:
             raise ValueError("The Raspberry Pi bot must be online before Points settings can be saved.")
@@ -3160,11 +3154,11 @@ def points_save_settings_route():
         if guild:
             for channel_id in thread_channels + checker_channels + ([log_channel_id] if log_channel_id else []):
                 channel = guild.get_channel(int(channel_id)) if str(channel_id).isdigit() else None
-                if not isinstance(channel, discord.TextChannel):
+                if channel is None:
                     raise ValueError("Choose only text channels from the connected server.")
             for role_id in command_roles + exempt_roles:
                 role = guild.get_role(int(role_id)) if str(role_id).isdigit() else None
-                if role is None or role.is_default():
+                if role is None or bool(getattr(role, "is_default", False)):
                     raise ValueError("Choose valid server roles for Points access and exemptions.")
 
         gamemode_texts = request.form.getlist("gamemode_text")
@@ -4085,9 +4079,9 @@ def save_carry_application_delivery_route():
             return redirect(url_for("home", page="access-control"))
 
     if mode == "bot":
-        guild = bot.guilds[0] if bot.guilds else None
+        guild = _dashboard_guild()
         channel = guild.get_channel(int(channel_id)) if guild and channel_id.isdigit() else None
-        if channel is None or not isinstance(channel, discord.TextChannel):
+        if channel is None:
             flash("❌ Select a text channel in the connected Carry server.", "danger")
             return redirect(url_for("home", page="access-control"))
 
