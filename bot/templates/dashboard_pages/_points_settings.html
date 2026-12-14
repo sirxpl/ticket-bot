@@ -15,7 +15,7 @@
                     <div class="points-admin-selector-controls">
                         <select aria-label="Choose an allowed role" class="points-admin-single">
                             <option value="">Choose a role...</option>
-                            {% for role in roles if not role.is_default() %}
+                            {% for role in roles if not role.is_default %}
                             <option value="{{ role.id }}">@{{ role.name }}</option>
                             {% endfor %}
                         </select>
@@ -81,7 +81,7 @@
                 </div>
                 <label class="points-admin-label" for="points-exempt-roles">Roles exempt from format enforcement (thread created, no automatic points)</label>
                 <div class="points-admin-selector" data-points-selector data-input-name="format_checker_exempt_role_ids">
-                    <div class="points-admin-selector-controls"><select id="points-exempt-roles" aria-label="Choose exempt roles" class="points-admin-single"><option value="">Choose a role...</option>{% for role in roles if not role.is_default() %}<option value="{{ role.id }}">@{{ role.name }}</option>{% endfor %}</select><button type="button" class="points-admin-add" data-selector-add>Add role</button></div>
+                    <div class="points-admin-selector-controls"><select id="points-exempt-roles" aria-label="Choose exempt roles" class="points-admin-single"><option value="">Choose a role...</option>{% for role in roles if not role.is_default %}<option value="{{ role.id }}">@{{ role.name }}</option>{% endfor %}</select><button type="button" class="points-admin-add" data-selector-add>Add role</button></div>
                     <div class="points-admin-selected" data-selector-selected aria-live="polite">{% for role in roles if role.id|string in points_config.format_checker.exempt_role_ids %}<span class="points-admin-selected-item"><input type="hidden" name="format_checker_exempt_role_ids" value="{{ role.id }}"><span>@{{ role.name }}</span><button type="button" data-selector-remove aria-label="Remove {{ role.name }}">×</button></span>{% endfor %}</div>
                 </div>
                 <div class="points-admin-format">
