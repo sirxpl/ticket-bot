@@ -48,10 +48,11 @@ class RemoteActionDispatchTests(unittest.IsolatedAsyncioTestCase):
         result = await dispatch_remote_action(
             bot, "publish_trial_schedule",
             {"channel_id": "33333333333333333", "force": True},
+            job_id="job-trial-123",
         )
         self.assertEqual(result["message_id"], str(message.id))
         cog.publish_or_update.assert_awaited_once_with(
-            channel_id=33333333333333333, force=True
+            channel_id=33333333333333333, force=True, operation_id="job-trial-123"
         )
 
     async def test_ticket_panel_uses_existing_publisher(self):
