@@ -12,6 +12,7 @@ import time
 import aiohttp
 from zoneinfo import ZoneInfo
 from pathlib import Path
+from types import SimpleNamespace
 from functools import wraps
 from urllib.parse import urlsplit
 from urllib.request import Request as URLRequest, urlopen
@@ -936,6 +937,34 @@ def _request_remote_action(action, payload, requested_by=None, wait_seconds=0):
         if time.monotonic() >= deadline:
             return current
         time.sleep(min(0.35, max(0.0, deadline - time.monotonic())))
+
+
+def _dashboard_guild():
+    """Return the local guild or a read-only snapshot supplied by the Pi worker."""
+    if get_service_role() != "web":
+        return bot.guilds[0] if bot.guilds else None
+    try:
+        job = _request_remote_action("get_guild_metadata", {}, wait_seconds=8)
+        if job.get("status") != "completed":
+            app.logger.warning("Pi guild metadata lookup did not complete (status=%s).", job.get("status"))
+            return None
+        data = job.get("result") or {}
+        guild_id = int(data["guild_id"])
+        roles = [SimpleNamespace(**item) for item in data.get("roles", [])]
+        channels = [SimpleNamespace(**item) for item in data.get("channels", [])]
+        categories = [SimpleNamespace(**item) for item in data.get("categories", [])]
+        role_map = {int(role.id): role for role in roles}
+        icon_url = data.get("icon_url")
+        return SimpleNamespace(
+            id=guild_id, name=str(data.get("name") or "Discord Server"),
+            icon=SimpleNamespace(url=icon_url) if icon_url else None,
+            roles=roles, text_channels=channels, categories=categories, members=[],
+            get_role=lambda role_id: role_map.get(int(role_id)),
+            get_member=lambda member_id: None,
+        )
+    except Exception:
+        app.logger.exception("Could not retrieve Discord server metadata from the Pi worker")
+        return None
 
 
 LOCKDOWN_ALLOWED_PATHS = {
@@ -1913,7 +1942,7 @@ def home(page="overview"):
         session.pop("user", None)
         return redirect(url_for("home"))
 
-    guild = bot.guilds[0] if bot.guilds else None
+    guild = _dashboard_guild()
     # Only populate channel and role lists on pages that actually render them.
     channels = guild.text_channels if guild and page in ("carry-settings", "trial-schedules", "access-control", "ticket-logs", "points") else []
     categories = guild.categories if guild and page == "carry-settings" else []
@@ -2604,9 +2633,9 @@ def toggle_tickets():
 def save_ticket_limits_route():
     if not _valid_carry_application_csrf():
         abort(400, "Your form expired. Reload Carry Manager Settings and try again.")
-    guild = bot.guilds[0] if bot.guilds else None
+    guild = _dashboard_guild()
     if guild is None:
-        flash("❌ The Discord bot is not connected to a server. Ticket limits were not saved.", "danger")
+        flash("❌ The Raspberry Pi bot is offline or its server metadata is unavailable. Ticket limits were not saved.", "danger")
         return redirect(url_for("home", page="carry-settings", _anchor="ticket-limits"))
     try:
         saved = save_ticket_limit_config(
@@ -3268,28 +3297,37 @@ def points_adjust_route():
             raise ValueError("Choose Set, Add, or Subtract.")
         if amount < 0 or (operation != "set" and amount < 1):
             raise ValueError("Set may use 0; Add and Subtract require at least 1 point.")
-        guild = bot.guilds[0] if bot.guilds else None
+        guild = _dashboard_guild()
+        if guild is None:
+            raise RuntimeError("The Raspberry Pi bot is offline or its server metadata is unavailable. Points were not changed.")
         member = guild.get_member(int(user_id)) if guild else None
         username = username or (getattr(member, "display_name", None) if member else None) or user_id
         updated = points.adjust_points(
-            guild.id if guild else "global", user_id, username,
+            guild.id, user_id, username,
             operation, amount, reason,
             session["user"]["id"], session["user"].get("username", "Dashboard"),
         )
-        if guild:
-            action = {"add": "manual_add", "subtract": "manual_subtract", "set": "manual_set"}[operation]
-            cog = bot.get_cog("PointsCog")
-            if cog and bot.loop.is_running():
-                asyncio.run_coroutine_threadsafe(
-                    cog._deliver_log(
-                        guild, action, user_id=user_id, username=username,
-                        amount=amount if operation != "subtract" else -amount,
-                        points_after=int(updated.get("points", 0)), reason=reason,
-                        actor_id=session["user"]["id"],
-                        actor_name=session["user"].get("username", "Dashboard"),
-                    ),
-                    bot.loop,
-                )
+        action = {"add": "manual_add", "subtract": "manual_subtract", "set": "manual_set"}[operation]
+        try:
+            _request_remote_action(
+                "deliver_points_log",
+                {
+                    "guild_id": str(guild.id),
+                    "operation": action,
+                    "details": {
+                        "user_id": user_id, "username": username,
+                        "amount": amount if operation != "subtract" else -amount,
+                        "points_after": int(updated.get("points", 0)),
+                        "reason": reason, "actor_id": session["user"]["id"],
+                        "actor_name": session["user"].get("username", "Dashboard"),
+                    },
+                },
+                wait_seconds=0,
+            )
+        except Exception:
+            # The balance is already committed to shared storage. Log delivery
+            # is best-effort here; queue failures are visible in server logs.
+            app.logger.exception("Points changed but its Discord audit log could not be queued")
         flash(f"Points updated for {username}. New balance: {int(updated.get('points', 0)):,}.", "success")
     except ValueError as error:
         flash(str(error), "danger")
