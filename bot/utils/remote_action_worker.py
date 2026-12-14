@@ -122,7 +122,8 @@ async def dispatch_remote_action(bot, action, payload, job_id=None):
             if key in allowed_fields
         }
         await cog._deliver_log(
-            guild, payload["operation"], _raise_errors=True,\n            operation_id=job_id, **clean_details
+            guild, payload["operation"], _raise_errors=True,
+            operation_id=job_id, **clean_details
         )
         return {"guild_id": str(guild.id), "operation": payload["operation"], "delivered": True}
 
