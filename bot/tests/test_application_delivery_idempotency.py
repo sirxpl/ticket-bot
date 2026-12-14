@@ -88,6 +88,71 @@ class ApplicationDeliveryIdempotencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(found, expected)
         self.assertEqual(channel.limit, 100)
 
+    async def test_delivery_recovers_webhook_message_without_resending(self):
+        application_id = "application-recover"
+        guild = SimpleNamespace(id=111)
+        existing_message = SimpleNamespace(
+            id=777,
+            webhook_id=123,
+            components=[
+                SimpleNamespace(
+                    content=f"**Application ID:** `{application_id}`",
+                    children=[],
+                )
+            ],
+        )
+
+        class Channel:
+            id = 222
+            send = AsyncMock(return_value=SimpleNamespace(id=888))
+
+            async def history(self, limit):
+                yield existing_message
+
+        channel = Channel()
+        channel.guild = guild
+        webhook = SimpleNamespace(
+            id=123,
+            channel_id=channel.id,
+            send=AsyncMock(),
+        )
+        webhook_factory = SimpleNamespace(fetch=AsyncMock(return_value=webhook))
+        bot = SimpleNamespace(
+            guilds=[guild],
+            get_channel=lambda channel_id: channel,
+            fetch_channel=AsyncMock(return_value=channel),
+        )
+        cog = module.CarryApplicationsCog.__new__(module.CarryApplicationsCog)
+        cog.bot = bot
+        cog._registered_application_ids = set()
+        application = {
+            "application_id": application_id,
+            "user_id": "11111111111111111",
+            "username": "Applicant",
+        }
+
+        with (
+            patch.object(module, "get_settings", return_value={
+                "carry_application_delivery": {
+                    "mode": "webhook",
+                    "webhook_url": "https://discord.com/api/webhooks/test",
+                }
+            }),
+            patch.object(module, "_review_url", return_value="https://example.test/review"),
+            patch.object(module.discord.Webhook, "from_url", return_value=webhook_factory),
+            patch.object(module, "ApplicationReviewView", return_value=object()),
+            patch.object(module, "update_application_notification") as update,
+        ):
+            await cog._deliver_application(application)
+
+        webhook.send.assert_not_awaited()
+        self.assertTrue(
+            any(
+                call.kwargs.get("webhook_message_id") == str(existing_message.id)
+                for call in update.call_args_list
+            )
+        )
+
     async def test_webhook_recovery_returns_none_when_no_exact_marker_exists(self):
         class Channel:
             async def history(self, limit):
