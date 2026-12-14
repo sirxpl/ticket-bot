@@ -38,6 +38,7 @@ class PointsStorageTests(unittest.TestCase):
 
     def test_discord_points_audit_is_a_full_components_v2_layout(self):
         import asyncio
+        import hashlib
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, Mock
         import discord
@@ -55,7 +56,7 @@ class PointsStorageTests(unittest.TestCase):
                     SimpleNamespace(id=777), "manual_add",
                     user_id="101", username="CarryOne", amount=100,
                     points_after=100, reason="Test award", actor_id="900",
-                    actor_name="Manager",
+                    actor_name="Manager", operation_id="job_points_test",
                 )
 
         asyncio.run(deliver())
@@ -64,6 +65,7 @@ class PointsStorageTests(unittest.TestCase):
         self.assertIsInstance(kwargs["view"], discord.ui.LayoutView)
         self.assertNotIn("embed", kwargs)
         self.assertIsNone(kwargs.get("content"))
+        self.assertEqual(kwargs["nonce"], hashlib.sha256(b"job_points_test").hexdigest()[:24])
 
     def test_default_config_is_independent_and_contains_full_v2_log_event_selection(self):
         first = points.default_points_config()
