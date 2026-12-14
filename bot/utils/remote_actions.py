@@ -25,6 +25,7 @@ _APPLICATION_ID = re.compile(r"^[a-f0-9]{32}$")
 # operations are rejected at enqueue time and must never be dynamically loaded.
 _ACTIONS = {
     "get_member_roles",
+    "get_guild_metadata",
     "publish_trial_schedule",
     "publish_ticket_panel",
     "process_application_notice",
@@ -54,6 +55,9 @@ def validate_action(action, payload):
 
     if action == "get_member_roles":
         return {"user_id": _snowflake(payload.get("user_id"), "user_id")}
+
+    if action == "get_guild_metadata":
+        return {}
 
     if action == "publish_trial_schedule":
         return {
