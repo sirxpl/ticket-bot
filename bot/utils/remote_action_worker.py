@@ -36,7 +36,8 @@ async def dispatch_remote_action(bot, action, payload, job_id=None):
             "roles": [
                 {"id": str(role.id), "name": str(role.name),
                  "position": int(getattr(role, "position", 0)),
-                 "colour": int(getattr(getattr(role, "colour", None), "value", 0))}
+                 "colour": int(getattr(getattr(role, "colour", None), "value", 0)),
+                 "is_default": bool(role.is_default())}
                 for role in guild.roles
             ],
             "channels": [
