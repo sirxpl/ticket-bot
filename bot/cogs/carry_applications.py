@@ -66,6 +66,38 @@ def _format_submitted_at(application):
     return discord.utils.format_dt(submitted_at, "R")
 
 
+def _component_text(component):
+    """Collect visible text from a message's Components V2 tree."""
+    if component is None:
+        return ""
+    if isinstance(component, str):
+        return component
+    parts = []
+    value = getattr(component, "content", None)
+    if isinstance(value, str):
+        parts.append(value)
+    for attribute in ("children", "components", "items"):
+        children = getattr(component, attribute, None)
+        if children:
+            try:
+                parts.extend(_component_text(child) for child in children)
+            except TypeError:
+                continue
+    return "\\n".join(part for part in parts if part)
+
+
+async def _find_existing_webhook_review_message(channel, webhook_id, application_id):
+    """Find a previously delivered review card before retrying a webhook send."""
+    marker = f"**Application ID:** `{application_id}`"
+    async for message in channel.history(limit=100):
+        if str(getattr(message, "webhook_id", "") or "") != str(webhook_id):
+            continue
+        visible_text = _component_text(getattr(message, "components", None))
+        if marker in visible_text:
+            return message
+    return None
+
+
 class ApplicationDecisionModal(discord.ui.Modal):
     def __init__(self, view, verdict):
         title = "Accept Carry Application" if verdict == "accepted" else "Deny Carry Application"
@@ -566,48 +598,16 @@ class CarryApplicationsCog(commands.Cog):
         if mode == "webhook":
             webhook_url = str(settings.get("webhook_url") or "")
             webhook = None
-            if not application.get("webhook_message_id"):
-                if not webhook_url:
-                    raise RuntimeError("No application review webhook is configured.")
+            if not webhook_url and not application.get("webhook_message_id"):
+                raise RuntimeError("No application review webhook is configured.")
+            if webhook_url:
                 webhook = await discord.Webhook.from_url(
                     webhook_url,
                     client=self.bot,
                 ).fetch()
-                webhook_message = await webhook.send(
-                    view=ApplicationReviewView(
-                        self.bot,
-                        application["application_id"],
-                        review_url,
-                        application=application,
-                        show_verdict_controls=False,
-                    ),
-                    wait=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                update_application_notification(
-                    application["application_id"],
-                    webhook_message_id=str(webhook_message.id),
-                    webhook_channel_id=str(webhook.channel_id or ""),
-                )
-                application["webhook_message_id"] = str(webhook_message.id)
-                application["webhook_channel_id"] = str(webhook.channel_id or "")
-            channel_id = application.get("webhook_channel_id")
-            if not channel_id:
-                if webhook is None:
-                    if not webhook_url:
-                        raise RuntimeError(
-                            "No application review webhook is configured."
-                        )
-                    webhook = await discord.Webhook.from_url(
-                        webhook_url,
-                        client=self.bot,
-                    ).fetch()
-                channel_id = webhook.channel_id
-                if channel_id:
-                    update_application_notification(
-                        application["application_id"],
-                        webhook_channel_id=str(channel_id),
-                    )
+            channel_id = application.get("webhook_channel_id") or getattr(
+                webhook, "channel_id", None
+            )
             if not channel_id:
                 raise RuntimeError(
                     "The configured webhook did not provide a Discord channel ID."
@@ -621,6 +621,39 @@ class CarryApplicationsCog(commands.Cog):
                 raise RuntimeError(
                     "The webhook must post in the connected Carry Service server."
                 )
+
+            if not application.get("webhook_message_id"):
+                if webhook is None:
+                    raise RuntimeError(
+                        "The configured application webhook could not be fetched."
+                    )
+                existing_message = await _find_existing_webhook_review_message(
+                    channel,
+                    webhook.id,
+                    application["application_id"],
+                )
+                if existing_message is not None:
+                    webhook_message = existing_message
+                else:
+                    webhook_message = await webhook.send(
+                        view=ApplicationReviewView(
+                            self.bot,
+                            application["application_id"],
+                            review_url,
+                            application=application,
+                            show_verdict_controls=False,
+                        ),
+                        wait=True,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                update_application_notification(
+                    application["application_id"],
+                    webhook_message_id=str(webhook_message.id),
+                    webhook_channel_id=str(channel_id),
+                )
+                application["webhook_message_id"] = str(webhook_message.id)
+                application["webhook_channel_id"] = str(channel_id)
+
             if not application.get("bot_message_id"):
                 message = await channel.send(
                     view=ApplicationReviewView(
