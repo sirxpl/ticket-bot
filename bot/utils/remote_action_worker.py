@@ -43,7 +43,7 @@ async def dispatch_remote_action(bot, action, payload, job_id=None):
                 {"id": str(channel.id), "name": str(channel.name),
                  "category_id": str(channel.category_id) if getattr(channel, "category_id", None) else None,
                  "position": int(getattr(channel, "position", 0)),
-                 "mention": str(getattr(channel, "mention", f\"<#{channel.id}>\"))}
+                 "mention": str(getattr(channel, "mention", f"<#{channel.id}>"))}
                 for channel in guild.text_channels
             ],
             "categories": [
