@@ -60,6 +60,7 @@ async def dispatch_remote_action(bot, action, payload, job_id=None):
         message = await cog.publish_or_update(
             channel_id=int(payload["channel_id"]),
             force=bool(payload.get("force", True)),
+            operation_id=job_id,
         )
         if message is None:
             raise RuntimeError("Trial schedule was not published; check its channel and bot permissions.")
