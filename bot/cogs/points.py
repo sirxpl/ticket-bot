@@ -1,5 +1,6 @@
 """Discord commands, Components V2 audit delivery, and Points channel automation."""
 import asyncio
+import hashlib
 import logging
 
 import discord
@@ -673,7 +674,7 @@ class PointsCog(commands.Cog):
     async def include_user(self, interaction: discord.Interaction, user: discord.Member, reason: str = None):
         await self._set_exclusion(interaction, user, False, reason)
 
-    async def _deliver_log(self, guild, action, _raise_errors=False, **fields):
+    async def _deliver_log(self, guild, action, _raise_errors=False, operation_id=None, **fields):
         try:
             config = await asyncio.to_thread(points.get_points_config, guild.id)
             logging_config = config.get("logging") or {}
@@ -718,7 +719,7 @@ class PointsCog(commands.Cog):
             container.add_item(discord.ui.Separator())
             container.add_item(discord.ui.TextDisplay("-# Carry Ticket Bot • Points Audit Log"))
             view.add_item(container)
-            await channel.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+            send_kwargs = {"view": view, "allowed_mentions": discord.AllowedMentions.none()}\n            if operation_id:\n                # Discord nonce deduplication is temporary, not a durable receipt.\n                send_kwargs["nonce"] = hashlib.sha256(str(operation_id).encode("utf-8")).hexdigest()[:24]\n            await channel.send(**send_kwargs)
         except Exception:
             logger.exception("Could not deliver Points Components V2 log for action=%s", action)
             if _raise_errors:
