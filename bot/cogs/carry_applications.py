@@ -600,9 +600,13 @@ class CarryApplicationsCog(commands.Cog):
         if mode == "webhook":
             webhook_url = str(settings.get("webhook_url") or "")
             webhook = None
-            if not webhook_url and not application.get("webhook_message_id"):
+            needs_webhook = (
+                not application.get("webhook_message_id")
+                or not application.get("webhook_channel_id")
+            )
+            if needs_webhook and not webhook_url:
                 raise RuntimeError("No application review webhook is configured.")
-            if webhook_url:
+            if needs_webhook:
                 webhook = await discord.Webhook.from_url(
                     webhook_url,
                     client=self.bot,
