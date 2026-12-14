@@ -11,7 +11,7 @@ from utils.remote_action_worker import (
 
 class RemoteActionDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_get_guild_metadata(self):
-        role = SimpleNamespace(id=76543210987654321, name="Staff", position=2, colour=SimpleNamespace(value=123))
+        role = SimpleNamespace(id=76543210987654321, name="Staff", position=2, colour=SimpleNamespace(value=123), is_default=lambda: False)
         channel = SimpleNamespace(id=33333333333333333, name="tickets", category_id=44444444444444444, position=1, mention="<#33333333333333333>")
         category = SimpleNamespace(id=44444444444444444, name="Tickets", position=0)
         guild = SimpleNamespace(id=11111111111111111, name="Carry Server", icon=None, roles=[role], text_channels=[channel], categories=[category])
