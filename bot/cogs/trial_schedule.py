@@ -1,5 +1,6 @@
 import asyncio
 import datetime as dt
+import hashlib
 import logging
 from zoneinfo import ZoneInfo
 
@@ -262,6 +263,7 @@ class TrialSchedule(commands.Cog):
         self,
         channel_id: int | str | None = None,
         force: bool = False,
+        operation_id: str | None = None,
     ):
         async with self._update_lock:
             now = asyncio.get_running_loop().time()
@@ -385,8 +387,14 @@ class TrialSchedule(commands.Cog):
                         await message.edit(**message_kwargs)
 
                 else:
-                    # Create the public schedule message.
-                    message = await channel.send(**message_kwargs)
+                    # Create the public schedule message. Dashboard queue
+                    # retries reuse a deterministic nonce for this job.
+                    send_kwargs = dict(message_kwargs)
+                    if operation_id:
+                        send_kwargs["nonce"] = hashlib.sha256(
+                            str(operation_id).encode("utf-8")
+                        ).hexdigest()[:24]
+                    message = await channel.send(**send_kwargs)
 
                     save_trial_schedule_settings(
                         {
