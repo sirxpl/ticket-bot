@@ -2638,6 +2638,8 @@ def save_ticket_limits_route():
         flash("❌ The Raspberry Pi bot is offline or its server metadata is unavailable. Ticket limits were not saved.", "danger")
         return redirect(url_for("home", page="carry-settings", _anchor="ticket-limits"))
     try:
+        if get_service_role() == "web":
+            get_shared_db()
         saved = save_ticket_limit_config(
             guild.id,
             request.form.get("active_ticket_limit"),
@@ -3302,6 +3304,8 @@ def points_adjust_route():
             raise RuntimeError("The Raspberry Pi bot is offline or its server metadata is unavailable. Points were not changed.")
         member = guild.get_member(int(user_id)) if guild else None
         username = username or (getattr(member, "display_name", None) if member else None) or user_id
+        if get_service_role() == "web":
+            get_shared_db()
         updated = points.adjust_points(
             guild.id, user_id, username,
             operation, amount, reason,
