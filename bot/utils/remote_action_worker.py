@@ -25,6 +25,34 @@ def _worker_id():
 
 async def dispatch_remote_action(bot, action, payload, job_id=None):
     """Execute one validated action using the already-running Discord client."""
+    if action == "get_guild_metadata":
+        if not bot.guilds:
+            raise RuntimeError("The bot is not connected to a server.")
+        guild = bot.guilds[0]
+        return {
+            "guild_id": str(guild.id),
+            "name": str(guild.name),
+            "icon_url": str(guild.icon.url) if getattr(guild, "icon", None) else None,
+            "roles": [
+                {"id": str(role.id), "name": str(role.name),
+                 "position": int(getattr(role, "position", 0)),
+                 "colour": int(getattr(getattr(role, "colour", None), "value", 0))}
+                for role in guild.roles
+            ],
+            "channels": [
+                {"id": str(channel.id), "name": str(channel.name),
+                 "category_id": str(channel.category_id) if getattr(channel, "category_id", None) else None,
+                 "position": int(getattr(channel, "position", 0)),
+                 "mention": str(getattr(channel, "mention", f\"<#{channel.id}>\"))}
+                for channel in guild.text_channels
+            ],
+            "categories": [
+                {"id": str(category.id), "name": str(category.name),
+                 "position": int(getattr(category, "position", 0))}
+                for category in guild.categories
+            ],
+        }
+
     if action == "get_member_roles":
         if not bot.guilds:
             raise RuntimeError("The bot is not connected to a server.")
