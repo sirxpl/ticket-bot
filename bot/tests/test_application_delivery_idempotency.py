@@ -57,5 +57,64 @@ class ApplicationDeliveryIdempotencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["nonce"], module._delivery_nonce(application_id, "confirmation-dm"))
 
 
+    async def test_webhook_recovery_matches_author_and_exact_application_marker(self):
+        application_id = "application-789"
+        expected = SimpleNamespace(
+            id=444,
+            webhook_id=123,
+            components=[
+                SimpleNamespace(
+                    content=f"## Carry Team Application\\n**Application ID:** `{application_id}`",
+                    children=[],
+                )
+            ],
+        )
+        unrelated_author = SimpleNamespace(
+            id=445,
+            webhook_id=999,
+            components=[SimpleNamespace(content=f"**Application ID:** `{application_id}`", children=[])],
+        )
+
+        class Channel:
+            async def history(self, limit):
+                self.limit = limit
+                for message in (unrelated_author, expected):
+                    yield message
+
+        channel = Channel()
+        found = await module._find_existing_webhook_review_message(
+            channel, 123, application_id
+        )
+        self.assertIs(found, expected)
+        self.assertEqual(channel.limit, 100)
+
+    async def test_webhook_recovery_returns_none_when_no_exact_marker_exists(self):
+        class Channel:
+            async def history(self, limit):
+                yield SimpleNamespace(
+                    id=446,
+                    webhook_id=123,
+                    components=[
+                        SimpleNamespace(content="Application ID: unrelated", children=[])
+                    ],
+                )
+
+        found = await module._find_existing_webhook_review_message(
+            Channel(), 123, "application-789"
+        )
+        self.assertIsNone(found)
+
+    async def test_webhook_recovery_propagates_history_permission_errors(self):
+        class Channel:
+            async def history(self, limit):
+                raise PermissionError("message history unavailable")
+                yield
+
+        with self.assertRaises(PermissionError):
+            await module._find_existing_webhook_review_message(
+                Channel(), 123, "application-789"
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
