@@ -44,8 +44,10 @@ class RemoteActionQueueTests(unittest.TestCase):
             self.enqueue(action="get_guild_metadata", payload={"guild_id": "123"})
 
     def test_payload_is_validated_and_normalized(self):
-        job = self.enqueue(payload={"user_id": "123456789012345678", "extra": "ignored"})
+        job = self.enqueue(payload={"user_id": "123456789012345678"})
         self.assertEqual(job["payload"], {"user_id": "123456789012345678"})
+        with self.assertRaises(ValueError):
+            self.enqueue(payload={"user_id": "123456789012345678", "extra": "unexpected"})
         with self.assertRaises(ValueError):
             self.enqueue(payload={"user_id": "not-a-discord-id"})
 
