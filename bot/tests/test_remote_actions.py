@@ -80,6 +80,25 @@ class RemoteActionQueueTests(unittest.TestCase):
         self.assertEqual(stored["status"], "completed")
         self.assertEqual(stored["result"], {"roles": ["1", "2"]})
 
+    def test_result_larger_than_previous_limit_is_accepted(self):
+        job = self.enqueue()
+        result = {"metadata": "x" * 40_000}
+        with patch.dict(os.environ, {"SERVICE_ROLE": "bot"}):
+            remote_actions.claim_remote_action("pi-worker")
+            self.assertTrue(remote_actions.complete_remote_action(
+                job["_id"], "pi-worker", result
+            ))
+        stored = self.db[remote_actions.COLLECTION_NAME].find_one({"_id": job["_id"]})
+        self.assertEqual(stored["result"], result)
+
+    def test_result_over_configured_limit_is_rejected(self):
+        job = self.enqueue()
+        result = "x" * remote_actions.MAX_RESULT_BYTES
+        with patch.dict(os.environ, {"SERVICE_ROLE": "bot"}):
+            remote_actions.claim_remote_action("pi-worker")
+            with self.assertRaisesRegex(ValueError, "result is too large"):
+                remote_actions.complete_remote_action(job["_id"], "pi-worker", result)
+
     def test_web_role_cannot_claim_or_complete_jobs(self):
         job = self.enqueue()
         with patch.dict(os.environ, {"SERVICE_ROLE": "web"}):
