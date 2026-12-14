@@ -72,6 +72,8 @@ def _component_text(component):
         return ""
     if isinstance(component, str):
         return component
+    if isinstance(component, (list, tuple)):
+        return "\\n".join(_component_text(child) for child in component)
     parts = []
     value = getattr(component, "content", None)
     if isinstance(value, str):
