@@ -97,10 +97,12 @@ class RemoteActionDispatchTests(unittest.IsolatedAsyncioTestCase):
             bot, "deliver_points_log",
             {"guild_id": str(guild.id), "operation": "manual_add",
              "details": {"user_id": "55555555555555555", "amount": 5}},
+            job_id="job_test_points_log",
         )
         self.assertTrue(result["delivered"])
         cog._deliver_log.assert_awaited_once_with(
             guild, "manual_add", _raise_errors=True,
+            operation_id="job_test_points_log",
             user_id="55555555555555555", amount=5
         )
 
