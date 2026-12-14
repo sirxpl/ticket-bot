@@ -3158,7 +3158,7 @@ def points_save_settings_route():
                     raise ValueError("Choose only text channels from the connected server.")
             for role_id in command_roles + exempt_roles:
                 role = guild.get_role(int(role_id)) if str(role_id).isdigit() else None
-                if role is None or bool(getattr(role, "is_default", False)):
+                if role is None or (role.is_default() if callable(getattr(role, "is_default", None)) else bool(getattr(role, "is_default", False))):
                     raise ValueError("Choose valid server roles for Points access and exemptions.")
 
         gamemode_texts = request.form.getlist("gamemode_text")
