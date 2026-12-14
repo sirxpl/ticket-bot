@@ -719,7 +719,11 @@ class PointsCog(commands.Cog):
             container.add_item(discord.ui.Separator())
             container.add_item(discord.ui.TextDisplay("-# Carry Ticket Bot • Points Audit Log"))
             view.add_item(container)
-            send_kwargs = {"view": view, "allowed_mentions": discord.AllowedMentions.none()}\n            if operation_id:\n                # Discord nonce deduplication is temporary, not a durable receipt.\n                send_kwargs["nonce"] = hashlib.sha256(str(operation_id).encode("utf-8")).hexdigest()[:24]\n            await channel.send(**send_kwargs)
+            send_kwargs = {"view": view, "allowed_mentions": discord.AllowedMentions.none()}
+            if operation_id:
+                # Discord nonce deduplication is temporary, not a durable receipt.
+                send_kwargs["nonce"] = hashlib.sha256(str(operation_id).encode("utf-8")).hexdigest()[:24]
+            await channel.send(**send_kwargs)
         except Exception:
             logger.exception("Could not deliver Points Components V2 log for action=%s", action)
             if _raise_errors:
