@@ -216,5 +216,45 @@ class RemoteActionQueueTests(unittest.TestCase):
         )
 
 
+class StaleLookupExpiryTests(unittest.TestCase):
+    def setUp(self):
+        self.db = mongomock.MongoClient().ticket_bot
+        for target in (remote_actions,):
+            patcher = patch.object(target, "get_shared_db", return_value=self.db)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        env = patch.dict(os.environ, {"SERVICE_ROLE": "all"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_stale_dashboard_lookups_are_expired_not_replayed(self):
+        old = remote_actions.enqueue_remote_action(
+            "get_guild_metadata", {}, "987654321098765432")
+        self.db[remote_actions.COLLECTION_NAME].update_one(
+            {"_id": old["_id"]},
+            {"$set": {"created_at": datetime.datetime.now(datetime.timezone.utc)
+                      - datetime.timedelta(seconds=remote_actions.EPHEMERAL_MAX_AGE_SECONDS + 5)}},
+        )
+        fresh = remote_actions.enqueue_remote_action(
+            "get_guild_metadata", {}, "987654321098765432")
+
+        claimed = remote_actions.claim_remote_action("pi-1")
+
+        self.assertEqual(claimed["_id"], fresh["_id"])
+        expired = self.db[remote_actions.COLLECTION_NAME].find_one({"_id": old["_id"]})
+        self.assertEqual(expired["status"], "failed")
+
+    def test_old_publish_jobs_are_still_claimed(self):
+        job = remote_actions.enqueue_remote_action(
+            "sync_native_pin_permissions", {}, "987654321098765432")
+        self.db[remote_actions.COLLECTION_NAME].update_one(
+            {"_id": job["_id"]},
+            {"$set": {"created_at": datetime.datetime.now(datetime.timezone.utc)
+                      - datetime.timedelta(hours=1)}},
+        )
+        claimed = remote_actions.claim_remote_action("pi-1")
+        self.assertEqual(claimed["_id"], job["_id"])
+
+
 if __name__ == "__main__":
     unittest.main()
