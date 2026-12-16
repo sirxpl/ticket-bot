@@ -18,6 +18,11 @@ COLLECTION_NAME = "bot_remote_actions"
 MAX_ATTEMPTS = 5
 DEFAULT_LEASE_SECONDS = 45
 MAX_RESULT_BYTES = 256_000
+# Read-only lookups that a web request waits a few seconds for. If the Pi was
+# offline when they were queued, nobody is waiting any more once it returns, so
+# they are expired instead of replayed (replaying a backlog delayed fresh lookups).
+EPHEMERAL_ACTIONS = ("get_member_roles", "get_guild_metadata")
+EPHEMERAL_MAX_AGE_SECONDS = 60
 _SNOWFLAKE = re.compile(r"^[0-9]{17,20}$")
 _APPLICATION_ID = re.compile(r"^[a-f0-9]{32}$")
 
@@ -194,6 +199,28 @@ def claim_remote_action(worker_id, lease_seconds=DEFAULT_LEASE_SECONDS):
         {"$set": {
             "status": "failed",
             "error": "Worker lease expired after the maximum number of attempts.",
+            "updated_at": now,
+            "failed_at": now,
+            "claimed_by": None,
+            "lease_expires_at": None,
+        }},
+    )
+
+    # Drop stale dashboard lookups so a backlog built up while the bot was off
+    # can never sit in front of the lookups the dashboard is waiting on now.
+    stale_before = now - datetime.timedelta(seconds=EPHEMERAL_MAX_AGE_SECONDS)
+    collection.update_many(
+        {
+            "action": {"$in": list(EPHEMERAL_ACTIONS)},
+            "created_at": {"$lt": stale_before},
+            "$or": [
+                {"status": "pending"},
+                {"status": "processing", "lease_expires_at": {"$lte": now}},
+            ],
+        },
+        {"$set": {
+            "status": "failed",
+            "error": "Expired before a worker was available.",
             "updated_at": now,
             "failed_at": now,
             "claimed_by": None,
