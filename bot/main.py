@@ -913,7 +913,7 @@ def _manual_bot_enabled():
         return False
 
 
-def _request_remote_action(action, payload, requested_by=None, wait_seconds=0):
+def _request_remote_action(action, payload, requested_by=None, wait_seconds=0, idempotency_key=None):
     """Queue a bot-only action and optionally wait briefly for its result.
 
     The requester is always the authenticated Discord user (or the applicant
@@ -923,7 +923,7 @@ def _request_remote_action(action, payload, requested_by=None, wait_seconds=0):
     requester = str(requested_by or user.get("id") or "").strip()
     if not requester:
         raise ValueError("A signed-in Discord user is required for this action.")
-    queued = enqueue_remote_action(action, payload, requester)
+    queued = enqueue_remote_action(action, payload, requester, idempotency_key)
     job_id = str(queued.get("_id") or "")
     if not job_id:
         raise RuntimeError("The remote action queue did not return a job ID.")
@@ -939,33 +939,82 @@ def _request_remote_action(action, payload, requested_by=None, wait_seconds=0):
         time.sleep(min(0.35, max(0.0, deadline - time.monotonic())))
 
 
+_GUILD_SNAPSHOT_TTL_SECONDS = 60
+_GUILD_SNAPSHOT_STALE_MAX_SECONDS = 6 * 3600
+_guild_snapshot_cache = {"data": None, "at": 0.0}
+
+
+def _pi_worker_online():
+    """True only while the Pi bot is publishing a fresh online heartbeat.
+
+    Used to avoid queueing dashboard lookups (and blocking the web request on
+    them) when nothing is there to answer.
+    """
+    try:
+        return bool(read_bot_heartbeat().get("online"))
+    except Exception:
+        return False
+
+
+def _guild_from_snapshot(data):
+    guild_id = int(data["guild_id"])
+    roles = [SimpleNamespace(**item) for item in data.get("roles", [])]
+    channels = [SimpleNamespace(**item) for item in data.get("channels", [])]
+    categories = [SimpleNamespace(**item) for item in data.get("categories", [])]
+    role_map = {int(role.id): role for role in roles}
+    channel_map = {int(channel.id): channel for channel in channels}
+    icon_url = data.get("icon_url")
+    return SimpleNamespace(
+        id=guild_id, name=str(data.get("name") or "Discord Server"),
+        icon=SimpleNamespace(url=icon_url) if icon_url else None,
+        roles=roles, text_channels=channels, categories=categories, members=[],
+        get_role=lambda role_id: role_map.get(int(role_id)),
+        get_channel=lambda channel_id: channel_map.get(int(channel_id)),
+        get_member=lambda member_id: None,
+    )
+
+
 def _dashboard_guild():
-    """Return the local guild or a read-only snapshot supplied by the Pi worker."""
+    """Return the local guild or a read-only snapshot supplied by the Pi worker.
+
+    On the web service the snapshot is cached briefly and the last good copy is
+    reused if the Pi is offline or slow, so Access Control never renders blank
+    selectors (or hangs waiting on a dead worker) just because the bot restarted.
+    """
     if get_service_role() != "web":
         return bot.guilds[0] if bot.guilds else None
+
+    cache = _guild_snapshot_cache
+    age = time.monotonic() - cache["at"]
+    data = cache["data"] if cache["data"] and age < _GUILD_SNAPSHOT_TTL_SECONDS else None
+
+    if data is None and _pi_worker_online():
+        try:
+            requester = str((session.get("user") or {}).get("id") or "")
+            bucket = int(time.time() // 10)
+            job = _request_remote_action(
+                "get_guild_metadata", {}, wait_seconds=5,
+                idempotency_key=f"guild-metadata:{requester}:{bucket}",
+            )
+            if job.get("status") == "completed" and (job.get("result") or {}).get("guild_id"):
+                data = job["result"]
+                cache["data"], cache["at"] = data, time.monotonic()
+            else:
+                app.logger.warning("Pi guild metadata lookup did not complete (status=%s).", job.get("status"))
+        except Exception:
+            app.logger.exception("Could not retrieve Discord server metadata from the Pi worker")
+
+    if data is None and cache["data"] and age < _GUILD_SNAPSHOT_STALE_MAX_SECONDS:
+        # Pi unavailable: fall back to the last known roles/channels (read-only
+        # display data) rather than rendering empty selectors.
+        data = cache["data"]
+    if data is None:
+        return None
     try:
-        job = _request_remote_action("get_guild_metadata", {}, wait_seconds=8)
-        if job.get("status") != "completed":
-            app.logger.warning("Pi guild metadata lookup did not complete (status=%s).", job.get("status"))
-            return None
-        data = job.get("result") or {}
-        guild_id = int(data["guild_id"])
-        roles = [SimpleNamespace(**item) for item in data.get("roles", [])]
-        channels = [SimpleNamespace(**item) for item in data.get("channels", [])]
-        categories = [SimpleNamespace(**item) for item in data.get("categories", [])]
-        role_map = {int(role.id): role for role in roles}
-        channel_map = {int(channel.id): channel for channel in channels}
-        icon_url = data.get("icon_url")
-        return SimpleNamespace(
-            id=guild_id, name=str(data.get("name") or "Discord Server"),
-            icon=SimpleNamespace(url=icon_url) if icon_url else None,
-            roles=roles, text_channels=channels, categories=categories, members=[],
-            get_role=lambda role_id: role_map.get(int(role_id)),
-            get_channel=lambda channel_id: channel_map.get(int(channel_id)),
-            get_member=lambda member_id: None,
-        )
+        return _guild_from_snapshot(data)
     except Exception:
-        app.logger.exception("Could not retrieve Discord server metadata from the Pi worker")
+        app.logger.exception("Discord server snapshot from the Pi worker was malformed")
+        cache["data"] = None
         return None
 
 
@@ -1092,9 +1141,13 @@ def get_member_role_ids(user_id):
     REST call and works fine without that intent.
     """
     if get_service_role() == "web":
+        if not _pi_worker_online():
+            app.logger.warning("Skipping remote role lookup for user=%s: Pi bot is offline.", user_id)
+            return []
         try:
             job = _request_remote_action(
-                "get_member_roles", {"user_id": str(user_id)}, wait_seconds=8
+                "get_member_roles", {"user_id": str(user_id)}, wait_seconds=6,
+                idempotency_key=f"member-roles:{user_id}:{int(time.time() // 10)}",
             )
             if job.get("status") == "completed":
                 return (job.get("result") or {}).get("role_ids", [])
@@ -5125,5 +5178,3 @@ if __name__ == "__main__":
     # Bot OFF/ON, idle sleep, and API cooldown retries never relaunch Flask.
     while True:
         time.sleep(3600)
-
-
