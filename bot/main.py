@@ -958,7 +958,15 @@ def _pi_worker_online():
 
 def _guild_from_snapshot(data):
     guild_id = int(data["guild_id"])
-    roles = [SimpleNamespace(**item) for item in data.get("roles", [])]
+    roles = []
+    for item in data.get("roles", []):
+        item = dict(item)
+        # The Pi sends is_default as a plain bool, but templates (and discord.py)
+        # treat it as a method: role.is_default(). Expose it the same way.
+        default_flag = bool(item.pop("is_default", False))
+        role = SimpleNamespace(**item)
+        role.is_default = lambda flag=default_flag: flag
+        roles.append(role)
     channels = [SimpleNamespace(**item) for item in data.get("channels", [])]
     categories = [SimpleNamespace(**item) for item in data.get("categories", [])]
     role_map = {int(role.id): role for role in roles}
