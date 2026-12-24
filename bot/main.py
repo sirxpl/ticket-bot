@@ -166,7 +166,7 @@ from utils.carry_applications import (
     submit_application,
 )
 
-from utils import blacklists, audit, pin_permissions, points
+from utils import blacklists, audit, pin_permissions, points, dm_presets
 from utils.service_runtime import (
     get_service_role, get_shared_db, publish_bot_heartbeat, read_bot_heartbeat,
     enqueue_remote_status_notification, get_remote_pending_notifications,
@@ -2361,6 +2361,7 @@ def home(page="overview"):
         manual_bot_enabled=_manual_bot_enabled(),
         bot_connected=bool(_bot_status_snapshot().get("online")),
         offline_schedule=get_offline_schedule() if page == "access-control" else {},
+        dm_presets=dm_presets.get_presets() if page == "access-control" else [],
         globally_blocked_users=get_globally_blocked_users() if page == "access-control" else [],
         generated_unblock_link=generated_unblock_link,
         active_unblock_links=active_unblock_links,
@@ -4353,6 +4354,41 @@ def access_save_offline_schedule():
         app.logger.exception("Failed to save bot offline schedule")
         flash(f"❌ Could not save the offline schedule: {exc}", "danger")
     return redirect(url_for("home", page="access-control"))
+
+
+def _change_dm_presets(change):
+    if not _valid_carry_application_csrf():
+        abort(400, "Your form expired. Reload Access Control and try again.")
+    try:
+        message = change()
+    except ValueError as error:
+        flash(str(error), "danger")
+    except Exception:
+        app.logger.exception("Could not change DM presets")
+        flash("DM presets could not be saved. Please retry.", "danger")
+    else:
+        audit.emit_event(bot, "dm_presets_changed", session["user"]["id"], change=message)
+        flash(message, "success")
+    return redirect(url_for("home", page="access-control", _anchor="access-dm-presets"))
+
+
+@app.post("/dashboard/dm/add-preset")
+@admin_required
+def add_dm_preset_route():
+    def change():
+        dm_presets.add_preset(*(request.form.get(k, "") for k in ("title", "group", "description")))
+        return "DM title added."
+    return _change_dm_presets(change)
+
+
+@app.post("/dashboard/dm/remove-preset")
+@admin_required
+def remove_dm_preset_route():
+    def change():
+        if not dm_presets.remove_preset(request.form.get("preset_id", "")):
+            raise ValueError("That title was already removed.")
+        return "DM title removed."
+    return _change_dm_presets(change)
 
 
 # --- BOT EVENT HANDLERS & RUNNER ---

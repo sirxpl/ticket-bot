@@ -25,6 +25,8 @@ AUDIT_EVENTS = {
     "access_entries_removed": "Access entries removed in bulk",
     "unblock_link_created": "Terms unblock link created",
     "unblock_link_revoked": "Terms unblock link revoked",
+    "dm_sent": "Staff DM sent",
+    "dm_presets_changed": "DM title presets changed",
 }
 _expected = {}
 _role_lock = threading.Lock()
