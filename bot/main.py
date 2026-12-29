@@ -1957,6 +1957,7 @@ def home(page="overview"):
             transcripts_total_pages=1,
             transcripts_total=1,
             user=None,
+            dashboard_csrf_token=None,
             preview_mode=True,
             guild_name="Carry Ticket Bot Demo",
             active_tickets=[
